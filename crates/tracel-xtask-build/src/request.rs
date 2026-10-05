@@ -36,19 +36,43 @@ pub struct BuildRequest {
     pub examples: bool,
     pub tests: bool,
     pub all_targets: bool,
+    #[serde(default)]
+    pub documentation: bool,
     pub binary_names: Vec<String>,
     pub example_names: Vec<String>,
     pub test_names: Vec<String>,
     pub no_run: bool,
     pub test_args: Vec<String>,
     pub rustc_flags: Vec<String>,
+    #[serde(default)]
+    pub rustdoc_flags: Vec<String>,
     pub clippy_flags: Vec<String>,
     pub locked: bool,
     pub offline: bool,
     pub env: BTreeMap<String, String>,
 }
 
+/// Pre-execution capability result. It never turns a failed build into a retry.
+#[derive(Debug)]
+pub enum NativeCapability {
+    Supported(Box<BuildRequest>),
+    UnsupportedNative { reason: &'static str },
+}
+
 impl BuildRequest {
+    pub fn native_capability(
+        args: &[&str],
+        cwd: &Path,
+        env: Option<HashMap<&str, &str>>,
+    ) -> NativeCapability {
+        match Self::from_cargo_args(args, cwd, env) {
+            Ok(request) => NativeCapability::Supported(Box::new(request)),
+            Err(_) => NativeCapability::UnsupportedNative {
+                reason: "native Bazel does not support these Cargo arguments or compiler settings",
+            },
+        }
+    }
+
     pub fn from_cargo_args(
         args: &[&str],
         cwd: &Path,
@@ -89,12 +113,14 @@ impl BuildRequest {
             examples: false,
             tests: false,
             all_targets: false,
+            documentation: false,
             binary_names: vec![],
             example_names: vec![],
             test_names: vec![],
             no_run: false,
             test_args: vec![],
             rustc_flags: vec![],
+            rustdoc_flags: vec![],
             clippy_flags: vec![],
             locked: false,
             offline: false,
@@ -164,6 +190,7 @@ impl BuildRequest {
                 "--example" => request.example_names.push(value()?),
                 "--test" => request.test_names.push(value()?),
                 "--no-run" => request.no_run = true,
+                "--doc" if operation == BuildOperation::Test => request.documentation = true,
                 "--no-deps" if operation == BuildOperation::Clippy => {}
                 "--locked" => request.locked = true,
                 "--offline" => request.offline = true,
@@ -185,6 +212,35 @@ impl BuildRequest {
                 unsupported => bail!(
                     "Cargo flag '{unsupported}' has no supported Bazel translation; select XTASK_BUILD_BACKEND=cargo"
                 ),
+            }
+        }
+        if request.documentation {
+            let mut other_targets = request.clone();
+            other_targets.documentation = false;
+            if other_targets.selects_targets() {
+                bail!("Cargo --doc cannot be combined with other target selection flags");
+            }
+            if request.no_run {
+                bail!(
+                    "stable Rust documentation tests compile while executing; --doc --no-run requires XTASK_BUILD_BACKEND=cargo with a supported rustdoc workflow"
+                );
+            }
+        }
+        if request.selects_doctests() {
+            let encoded_docs = request
+                .env
+                .get("CARGO_ENCODED_RUSTDOCFLAGS")
+                .cloned()
+                .or_else(|| std::env::var("CARGO_ENCODED_RUSTDOCFLAGS").ok());
+            if let Some(flags) = encoded_docs {
+                request.rustdoc_flags.extend(split_encoded_flags(&flags));
+            } else if let Some(flags) = request
+                .env
+                .get("RUSTDOCFLAGS")
+                .cloned()
+                .or_else(|| std::env::var("RUSTDOCFLAGS").ok())
+            {
+                request.rustdoc_flags.extend(split_flags(&flags));
             }
         }
         if request.jobs.is_none() {
@@ -223,20 +279,16 @@ impl BuildRequest {
             .cloned()
             .or_else(|| std::env::var("CARGO_ENCODED_RUSTFLAGS").ok());
         if let Some(flags) = encoded {
-            request.rustc_flags.extend(
-                flags
-                    .split('\u{1f}')
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-            );
+            request.rustc_flags.extend(split_encoded_flags(&flags));
         } else if let Some(flags) = request
             .env
             .get("RUSTFLAGS")
             .cloned()
             .or_else(|| std::env::var("RUSTFLAGS").ok())
         {
-            request.rustc_flags.extend(split_flags(&flags)?);
+            request.rustc_flags.extend(split_flags(&flags));
         }
+        reject_native_cpu(&request.rustc_flags)?;
         for flag in &request.rustc_flags {
             if flag.contains("incremental")
                 || flag.contains("instrument-coverage")
@@ -248,8 +300,15 @@ impl BuildRequest {
         Ok(request)
     }
 
+    pub(crate) fn selects_doctests(&self) -> bool {
+        self.operation == BuildOperation::Test
+            && !self.no_run
+            && (self.documentation || !self.selects_targets())
+    }
+
     pub(crate) fn selects_targets(&self) -> bool {
-        self.library
+        self.documentation
+            || self.library
             || self.binaries
             || self.examples
             || self.tests
@@ -260,50 +319,100 @@ impl BuildRequest {
     }
 }
 
-// RUSTFLAGS uses shell-style word quoting, but must never execute a shell.
-fn split_flags(input: &str) -> Result<Vec<String>> {
-    let mut words = vec![];
-    let mut current = String::new();
-    let mut quote = None;
-    let mut escape = false;
-    for c in input.chars() {
-        if escape {
-            current.push(c);
-            escape = false;
-            continue;
-        }
-        if c == '\\' && quote != Some('\'') {
-            escape = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            } else {
-                current.push(c);
-            }
-        } else if c == '\'' || c == '"' {
-            quote = Some(c);
-        } else if c.is_whitespace() {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(c);
+// An inferred CPU model is not represented by the portable Bazel platform key.
+// Named CPU values remain explicit compiler inputs and are safe to cache.
+fn reject_native_cpu(flags: &[String]) -> Result<()> {
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        let option = match flag.as_str() {
+            "-C" | "--codegen" => flags.next().map(String::as_str),
+            _ => flag
+                .strip_prefix("-C")
+                .map(|value| value.strip_prefix('=').unwrap_or(value))
+                .or_else(|| flag.strip_prefix("--codegen=")),
+        };
+        if option.is_some_and(|option| {
+            option.split_once('=').is_some_and(|(name, value)| {
+                matches!(name, "target-cpu" | "target_cpu") && value == "native"
+            })
+        }) {
+            bail!(
+                "target-cpu=native depends on a machine CPU model absent from shared Bazel cache keys; choose an explicit target CPU or select XTASK_BUILD_BACKEND=cargo"
+            );
         }
     }
-    if quote.is_some() || escape {
-        bail!("unclosed quote or escape in RUSTFLAGS");
+    Ok(())
+}
+
+// Match Cargo's environment parser: literal spaces delimit ordinary flags;
+// quotes/backslashes are bytes in the argument, never shell syntax.
+fn split_flags(input: &str) -> Vec<String> {
+    input
+        .split(' ')
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn split_encoded_flags(input: &str) -> Vec<String> {
+    if input.is_empty() {
+        vec![]
+    } else {
+        input.split('\x1f').map(str::to_owned).collect()
     }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    Ok(words)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn doctest_selection_matches_cargo_targets_and_no_run() {
+        for arguments in [
+            vec!["test"],
+            vec!["test", "-p", "example", "filter"],
+            vec!["test", "--doc"],
+        ] {
+            assert!(
+                BuildRequest::from_cargo_args(&arguments, Path::new("."), None)
+                    .unwrap()
+                    .selects_doctests()
+            );
+        }
+        for arguments in [
+            vec!["test", "--lib"],
+            vec!["test", "--tests"],
+            vec!["test", "--all-targets"],
+            vec!["test", "--test", "*"],
+            vec!["test", "--no-run"],
+            vec!["build"],
+        ] {
+            assert!(
+                !BuildRequest::from_cargo_args(&arguments, Path::new("."), None)
+                    .unwrap()
+                    .selects_doctests()
+            );
+        }
+        assert!(
+            BuildRequest::from_cargo_args(&["test", "--doc", "--lib"], Path::new("."), None)
+                .is_err()
+        );
+        assert!(
+            BuildRequest::from_cargo_args(&["test", "--doc", "--no-run"], Path::new("."), None)
+                .is_err()
+        );
+        let request = BuildRequest::from_cargo_args(
+            &["test", "--doc"],
+            Path::new("."),
+            Some(HashMap::from([
+                ("CARGO_ENCODED_RUSTDOCFLAGS", "--cfg\x1fdoc_check"),
+                ("RUSTDOCFLAGS", "--cfg ignored"),
+            ])),
+        )
+        .unwrap();
+        assert_eq!(request.rustdoc_flags, ["--cfg", "doc_check"]);
+    }
+
     #[test]
     fn explicit_environment_selects_toolchain_and_jobs() {
         let request = BuildRequest::from_cargo_args(
@@ -372,10 +481,99 @@ mod tests {
         );
     }
     #[test]
-    fn rustflags_are_parsed_without_shell_execution() {
+    fn native_cpu_codegen_forms_require_cargo() {
+        for input in [
+            "-Ctarget-cpu=native",
+            "-C target-cpu=native",
+            "-C=target-cpu=native",
+            "--codegen=target-cpu=native",
+            "--codegen target-cpu=native",
+            "-Ctarget_cpu=native",
+        ] {
+            let tokens = split_flags(input);
+            assert!(reject_native_cpu(&tokens).is_err(), "{input}");
+            let encoded = tokens.join("\x1f");
+            let error = BuildRequest::from_cargo_args(
+                &["build"],
+                Path::new("."),
+                Some(HashMap::from([(
+                    "CARGO_ENCODED_RUSTFLAGS",
+                    encoded.as_str(),
+                )])),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("XTASK_BUILD_BACKEND=cargo"));
+        }
+    }
+
+    #[test]
+    fn named_cpus_and_unrelated_native_text_remain_explicit_inputs() {
+        for input in [
+            "-Ctarget-cpu=generic",
+            "-C target-cpu=apple-m1",
+            "--codegen=target-cpu=haswell",
+            "--codegen target-cpu=generic",
+            "--cfg note=\"target-cpu=native\"",
+        ] {
+            let tokens = split_flags(input);
+            let encoded = tokens.join("\x1f");
+            let request = BuildRequest::from_cargo_args(
+                &["build"],
+                Path::new("."),
+                Some(HashMap::from([(
+                    "CARGO_ENCODED_RUSTFLAGS",
+                    encoded.as_str(),
+                )])),
+            )
+            .unwrap();
+            assert_eq!(request.rustc_flags, tokens);
+        }
+    }
+
+    #[test]
+    fn ordinary_flags_match_cargo_literal_space_parser() {
         assert_eq!(
-            split_flags("--cfg 'feature=\"hello world\"' -C link-arg=\\$HOME").unwrap(),
-            ["--cfg", "feature=\"hello world\"", "-C", "link-arg=$HOME"]
+            split_flags(r#" --cfg=flavor="cpu"  -C link-arg=\$HOME "#),
+            [r#"--cfg=flavor="cpu""#, "-C", r#"link-arg=\$HOME"#]
         );
+        assert_eq!(split_flags("  --cfg\tcustom  "), ["--cfg\tcustom"]);
+        assert_eq!(split_flags("'unclosed \\"), ["'unclosed", "\\"]);
+    }
+
+    #[test]
+    fn encoded_flags_preserve_empty_tokens_and_override_ordinary_flags() {
+        assert!(split_encoded_flags("").is_empty());
+        assert_eq!(
+            split_encoded_flags("--cfg\x1fcustom\x1f"),
+            ["--cfg", "custom", ""]
+        );
+        let request = BuildRequest::from_cargo_args(
+            &["test", "--doc"],
+            Path::new("."),
+            Some(HashMap::from([
+                ("CARGO_ENCODED_RUSTFLAGS", "--cfg\x1fcustom\x1f"),
+                ("RUSTFLAGS", "ignored"),
+                ("CARGO_ENCODED_RUSTDOCFLAGS", ""),
+                ("RUSTDOCFLAGS", "ignored"),
+            ])),
+        )
+        .unwrap();
+        assert_eq!(request.rustc_flags, ["--cfg", "custom", ""]);
+        assert!(request.rustdoc_flags.is_empty());
+    }
+
+    #[test]
+    fn ordinary_compiler_and_doc_flags_preserve_cfg_quotes() {
+        let request = BuildRequest::from_cargo_args(
+            &["test", "--doc"],
+            Path::new("."),
+            Some(HashMap::from([
+                ("RUSTFLAGS", r#"--cfg=flavor="cpu""#),
+                ("RUSTDOCFLAGS", r#"--cfg=docs="yes""#),
+            ])),
+        )
+        .unwrap();
+        assert_eq!(request.rustc_flags, [r#"--cfg=flavor="cpu""#]);
+        assert_eq!(request.rustdoc_flags, [r#"--cfg=docs="yes""#]);
     }
 }

@@ -20,6 +20,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     env:
       XTASK_CACHE_HOME: ${{ runner.temp }}/xtask-bazel-native
+      XTASK_FIXTURE_CACHE_HOME: ${{ runner.temp }}/xtask-bazel-native
+      CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust
@@ -36,7 +38,7 @@ jobs:
       - name: Bazel-enabled consumer commands compile
         run: cargo check --package xtask-feature-tests --no-default-features --features bazel,build,compile,check,test,clean,validate
       - name: Native compilation, tests, and cache restoration
-        run: cargo test --package tracel-xtask-build --test native_bazel -- --ignored --nocapture
+        run: cargo test --package tracel-xtask-build --test native_bazel --test unit_contexts --test git_workspace --test example_bazel --test doctest_bazel --test check_bazel --test diagnostics_bazel --test compiler_settings_bazel --test build_script_flags_bazel --test mixed_crate_types_bazel --test conditional_dependency_cfg_bazel -- --ignored --nocapture --test-threads=1
       - name: Installed CLI bootstrap and legacy Cargo override
         run: cargo test --package tracel-xtask-cli --test bazel_bootstrap -- --ignored --nocapture
 

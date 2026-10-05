@@ -254,6 +254,15 @@ const XTASK_CLI_ENVVAR: &str = "XTASK_CLI";
 #[derive(clap::Parser)]
 #[command(author, version, about, long_about = None)]
 pub struct XtaskArgs<C: clap::Subcommand + Display> {
+    /// Use Cargo for compilation, overriding environment and workspace settings.
+    #[arg(long, global = true, conflicts_with_all = ["bazel", "auto"])]
+    pub cargo: bool,
+    /// Use native Bazel compilation (requires the bazel Cargo feature).
+    #[arg(long, global = true, conflicts_with_all = ["cargo", "auto"])]
+    pub bazel: bool,
+    /// Choose a compilation backend from local observations (requires bazel).
+    #[arg(long, global = true, conflicts_with_all = ["cargo", "bazel"])]
+    pub auto: bool,
     /// Enable code coverage for Rust code if available (see coverage command for more info).
     #[arg(long)]
     pub enable_coverage: bool,
@@ -270,6 +279,29 @@ pub struct XtaskArgs<C: clap::Subcommand + Display> {
     pub command: C,
 }
 
+impl<C: clap::Subcommand + Display> XtaskArgs<C> {
+    /// Validate and return the explicit backend choice before command setup.
+    pub fn backend_mode(&self) -> anyhow::Result<Option<crate::utils::backend_mode::BackendMode>> {
+        use crate::utils::backend_mode::BackendMode;
+        anyhow::ensure!(
+            usize::from(self.cargo) + usize::from(self.bazel) + usize::from(self.auto) <= 1,
+            "--cargo, --bazel and --auto are mutually exclusive"
+        );
+        if !cfg!(feature = "bazel") && (self.bazel || self.auto) {
+            anyhow::bail!("--bazel and --auto require the bazel Cargo feature");
+        }
+        Ok(if self.cargo {
+            Some(BackendMode::Cargo)
+        } else if self.bazel {
+            Some(BackendMode::Bazel)
+        } else if self.auto {
+            Some(BackendMode::Auto)
+        } else {
+            None
+        })
+    }
+}
+
 pub fn parse_args<C>() -> anyhow::Result<(XtaskArgs<C>, Environment)>
 where
     C: clap::Subcommand + std::fmt::Display,
@@ -283,8 +315,43 @@ where
     }
     let matches = cmd.get_matches();
     let args = XtaskArgs::<C>::from_arg_matches(&matches)?;
+    args.backend_mode()?;
     let env = Environment::new(args.environment_name.clone(), args.environment_index);
     Ok((args, env))
+}
+
+fn explicit_backend_mode<C: clap::Subcommand + Display>(
+    args: &XtaskArgs<C>,
+) -> anyhow::Result<Option<crate::utils::backend_mode::BackendMode>> {
+    let parsed = args.backend_mode()?;
+    let marker = std::env::var("XTASK_BUILD_BACKEND_CLI").ok();
+    resolve_explicit_backend_mode(
+        parsed,
+        std::env::var("XTASK_CLI").as_deref() == Ok("1"),
+        marker.as_deref(),
+    )
+}
+
+fn resolve_explicit_backend_mode(
+    parsed: Option<crate::utils::backend_mode::BackendMode>,
+    via_cli: bool,
+    marker: Option<&str>,
+) -> anyhow::Result<Option<crate::utils::backend_mode::BackendMode>> {
+    if parsed.is_some() {
+        return Ok(parsed);
+    }
+    // Keep the standalone CLI's flag authoritative without process env mutation.
+    if let Some(mode) = marker.filter(|_| via_cli) {
+        use crate::utils::backend_mode::BackendMode;
+        return match mode {
+            "cargo" => Ok(Some(BackendMode::Cargo)),
+            "bazel" if cfg!(feature = "bazel") => Ok(Some(BackendMode::Bazel)),
+            "auto" if cfg!(feature = "bazel") => Ok(Some(BackendMode::Auto)),
+            "bazel" | "auto" => anyhow::bail!("--bazel and --auto require the bazel Cargo feature"),
+            _ => anyhow::bail!("invalid explicit backend mode forwarded by xtask CLI"),
+        };
+    }
+    Ok(None)
 }
 
 pub fn init_xtask<C: clap::Subcommand + Display>(
@@ -292,6 +359,8 @@ pub fn init_xtask<C: clap::Subcommand + Display>(
 ) -> anyhow::Result<(XtaskArgs<C>, Environment)> {
     let args = config.0;
     let env = config.1;
+    let mode = explicit_backend_mode(&args)?;
+    crate::utils::backend_mode::set_override(mode).map_err(anyhow::Error::msg)?;
     if std::env::var(XTASK_CLI_ENVVAR).is_ok() {
         eprintln!("{} {}", add_command_prefix(), args.command);
     }
@@ -347,4 +416,83 @@ fn add_help_prefix(cmd: &mut clap::Command) {
         add_help_prefix(sub);
     }
     *cmd = owned;
+}
+
+#[cfg(test)]
+mod backend_mode_tests {
+    use super::*;
+    use clap::Parser as _;
+
+    #[derive(clap::Subcommand)]
+    enum Command {
+        Compile,
+    }
+    impl Display for Command {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("compile")
+        }
+    }
+
+    #[test]
+    fn backend_flags_are_global_and_mutually_exclusive() {
+        for flag in ["--cargo", "--bazel", "--auto"] {
+            let before = XtaskArgs::<Command>::try_parse_from(["xtask", flag, "compile"]).unwrap();
+            let after = XtaskArgs::<Command>::try_parse_from(["xtask", "compile", flag]).unwrap();
+            assert_eq!(
+                (before.cargo, before.bazel, before.auto),
+                (after.cargo, after.bazel, after.auto)
+            );
+        }
+        for pair in [
+            ["--cargo", "--bazel"],
+            ["--cargo", "--auto"],
+            ["--bazel", "--auto"],
+        ] {
+            let parsed =
+                XtaskArgs::<Command>::try_parse_from(["xtask", pair[0], "compile", pair[1]]);
+            // Clap can retain conflicting global flags across match levels.
+            // parse_args applies this validation immediately after Clap parsing.
+            assert!(parsed.is_err() || parsed.unwrap().backend_mode().is_err());
+        }
+    }
+
+    #[test]
+    fn forwarded_cli_mode_requires_cli_context_and_local_flag_wins() {
+        use crate::utils::backend_mode::BackendMode;
+        assert_eq!(
+            resolve_explicit_backend_mode(None, false, Some("cargo")).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_explicit_backend_mode(None, true, Some("cargo")).unwrap(),
+            Some(BackendMode::Cargo)
+        );
+        assert_eq!(
+            resolve_explicit_backend_mode(Some(BackendMode::Cargo), true, Some("invalid")).unwrap(),
+            Some(BackendMode::Cargo)
+        );
+        assert!(resolve_explicit_backend_mode(None, true, Some("invalid")).is_err());
+        let native = resolve_explicit_backend_mode(None, true, Some("auto"));
+        assert_eq!(native.is_ok(), cfg!(feature = "bazel"));
+    }
+
+    #[test]
+    fn legacy_parse_has_no_explicit_backend() {
+        let args = XtaskArgs::<Command>::try_parse_from(["xtask", "compile"]).unwrap();
+        assert_eq!(args.backend_mode().unwrap(), None);
+        let args = XtaskArgs::<Command>::try_parse_from(["xtask", "--cargo", "compile"]).unwrap();
+        assert_eq!(
+            args.backend_mode().unwrap(),
+            Some(crate::utils::backend_mode::BackendMode::Cargo)
+        );
+    }
+
+    #[cfg(not(feature = "bazel"))]
+    #[test]
+    fn feature_disabled_explicit_native_modes_are_rejected() {
+        for flag in ["--bazel", "--auto"] {
+            let args = XtaskArgs::<Command>::try_parse_from(["xtask", flag, "compile"]).unwrap();
+            assert!(args.backend_mode().is_err());
+        }
+    }
 }

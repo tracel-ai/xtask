@@ -1,0 +1,23 @@
+--- a/rust/private/clippy.bzl
++++ b/rust/private/clippy.bzl
+@@ -140,7 +140,8 @@
+     # Gather the necessary rust flags to apply lints, if they were provided.
+     clippy_flags = []
+     lint_files = []
+-    if hasattr(ctx.rule.attr, "lint_config") and ctx.rule.attr.lint_config:
++    has_lint_config = bool(hasattr(ctx.rule.attr, "lint_config") and ctx.rule.attr.lint_config)
++    if has_lint_config:
+         clippy_flags = clippy_flags + \
+                        ctx.rule.attr.lint_config[LintsInfo].clippy_lint_flags + \
+                        ctx.rule.attr.lint_config[LintsInfo].rustc_lint_flags
+@@ -208,7 +209,9 @@
+         args.process_wrapper_flags.add("--touch-file", success_marker)
+         outputs.append(success_marker)
+ 
+-    if clippy_flags or lint_files:
++    # An explicit lint configuration can intentionally leave compiler defaults
++    # unchanged, as Cargo does. Its presence must not imply -Dwarnings.
++    if clippy_flags or lint_files or has_lint_config:
+         args.rustc_flags.add_all(clippy_flags)
+     else:
+         # The user didn't provide any clippy flags explicitly so we apply conservative defaults.

@@ -1,3 +1,5 @@
+pub mod backend_mode;
+
 #[cfg(any(
     feature = "aws",
     feature = "aws-asg-instance-picker",

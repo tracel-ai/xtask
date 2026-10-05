@@ -1,0 +1,72 @@
+--- a/cargo/private/cargo_build_script_runner/lib.rs
++++ b/cargo/private/cargo_build_script_runner/lib.rs
+@@ -37,6 +37,8 @@
+     LinkSearch(String),
+     /// cargo::rustc-cfg
+     Cfg(String),
++    /// cargo::rustc-check-cfg
++    CheckCfg(String),
+     /// cargo::rustc-flags
+     Flags(String),
+     /// cargo::rustc-link-arg
+@@ -70,6 +72,7 @@
+             "rustc-link-lib" => Some(BuildScriptOutput::LinkLib(param)),
+             "rustc-link-search" => Some(BuildScriptOutput::LinkSearch(param)),
+             "rustc-cfg" => Some(BuildScriptOutput::Cfg(param)),
++            "rustc-check-cfg" => Some(BuildScriptOutput::CheckCfg(param)),
+             "rustc-flags" => Some(BuildScriptOutput::Flags(param)),
+             "rustc-link-arg" => Some(BuildScriptOutput::LinkArg(param)),
+             "rustc-env" => Some(BuildScriptOutput::Env(param)),
+@@ -220,6 +223,9 @@
+         for flag in outputs {
+             match flag {
+                 BuildScriptOutput::Cfg(e) => compile_flags.push(format!("--cfg={e}")),
++                BuildScriptOutput::CheckCfg(e) => {
++                    compile_flags.push(format!("--check-cfg={e}"))
++                }
+                 BuildScriptOutput::Flags(e) => compile_flags.push(e.to_owned()),
+                 BuildScriptOutput::LinkArg(e) => compile_flags.push(format!("-Clink-arg={e}")),
+                 BuildScriptOutput::LinkLib(e) => link_flags.push(format!("-l{e}")),
+@@ -398,6 +404,42 @@
+     }
+ 
+     #[test]
++    fn check_cfg_directives_preserve_payloads_and_order() {
++        // Build-script output is line-oriented. Both prefixes and all possible
++        // values, including inactive values, must survive without shell parsing.
++        let values = r#"cfg(mode, values("cpu", "metal", "quote\"value", "path\\value"))"#;
++        let lines = format!(
++            "cargo:rustc-check-cfg=cfg(disabled)\ncargo::rustc-check-cfg={values}\ncargo::rustc-cfg=mode=\"cpu\"\ncargo:rustc-check-cfg=cfg(enabled)\ncargo::rustc-cfg=enabled\nnot-cargo:rustc-check-cfg=cfg(ignored)\n"
++        );
++        let outputs = BuildScriptOutput::outputs_from_reader(
++            BufReader::new(Cursor::new(lines.as_str())),
++            false,
++        );
++        assert_eq!(
++            outputs,
++            vec![
++                BuildScriptOutput::CheckCfg("cfg(disabled)".to_owned()),
++                BuildScriptOutput::CheckCfg(values.to_owned()),
++                BuildScriptOutput::Cfg("mode=\"cpu\"".to_owned()),
++                BuildScriptOutput::CheckCfg("cfg(enabled)".to_owned()),
++                BuildScriptOutput::Cfg("enabled".to_owned()),
++            ]
++        );
++        assert_eq!(
++            BuildScriptOutput::outputs_to_flags(&outputs, "/unused", ""),
++            CompileAndLinkFlags {
++                compile_flags: format!(
++                    "--check-cfg=cfg(disabled)\n--check-cfg={values}\n--cfg=mode=\"cpu\"\n--check-cfg=cfg(enabled)\n--cfg=enabled"
++                ),
++                link_flags: String::new(),
++                link_search_paths: String::new(),
++            }
++        );
++        assert!(BuildScriptOutput::outputs_to_dep_env(&outputs, "unused", "/unused").is_empty());
++        assert!(BuildScriptOutput::outputs_to_env(&outputs, "/unused", "").is_empty());
++    }
++
++    #[test]
+     fn invalid_utf8() {
+         let buff = Cursor::new(
+             b"

@@ -1,0 +1,13 @@
+diff --git a/rust/private/clippy.bzl b/rust/private/clippy.bzl
+--- a/rust/private/clippy.bzl
++++ b/rust/private/clippy.bzl
+@@ -348,6 +348,9 @@
+         "_extra_rustc_flag": attr.label(
+             default = Label("//rust/settings:extra_rustc_flag"),
+         ),
++        "_extra_exec_rustc_flag": attr.label(
++            default = Label("//rust/settings:extra_exec_rustc_flag"),
++        ),
+         "_incompatible_change_clippy_error_format": attr.label(
+             doc = "Whether to use the _clippy_error_format attribute",
+             default = "//rust/settings:incompatible_change_clippy_error_format",

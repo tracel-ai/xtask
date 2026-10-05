@@ -23,6 +23,8 @@ const MARKER_CONTENTS: &str = "tracel-xtask managed Bazel artifact cache v1\n";
 pub struct CachePaths {
     pub root: PathBuf,
     pub artifact_cache: PathBuf,
+    /// Shared extracted repositories; separate from compiled artifact storage.
+    pub repository_contents_cache: Option<PathBuf>,
     pub workspace_root: PathBuf,
     pub output_user_root: PathBuf,
     pub binaries: PathBuf,
@@ -65,6 +67,10 @@ impl CachePaths {
             output_user_root: workspace_root.join("output"),
             workspace_root,
             artifact_cache,
+            repository_contents_cache: config
+                .bazel
+                .repository_contents_cache
+                .then(|| root.join("repository-contents-v1")),
             binaries: cache_home.join("targets/bazel-v1").join(&checkout_id),
             runtime_dir: root.join("runtime"),
             root,
@@ -86,6 +92,9 @@ impl CachePaths {
 
     fn ensure_base(&self) -> Result<()> {
         for directory in [&self.root, &self.root.join("locks"), &self.runtime_dir] {
+            ensure_plain_directory(directory)?;
+        }
+        if let Some(directory) = &self.repository_contents_cache {
             ensure_plain_directory(directory)?;
         }
         Ok(())
@@ -263,6 +272,8 @@ pub enum CacheOperation {
     Doctor,
     Prune,
     Clear,
+    /// Remove this workspace's generated state while keeping shared artifacts.
+    Purge,
 }
 
 /// CLI-facing wrapper. Cache management never deletes source directories or
@@ -273,7 +284,8 @@ pub fn manage(operation: &str, repository: &Path, workspace: &Path) -> Result<()
         "doctor" => CacheOperation::Doctor,
         "prune" => CacheOperation::Prune,
         "clear" => CacheOperation::Clear,
-        _ => bail!("unknown cache operation; expected status, doctor, prune or clear"),
+        "purge" => CacheOperation::Purge,
+        _ => bail!("unknown cache operation; expected status, doctor, prune, clear or purge"),
     };
     println!("{}", manage_cache(repository, workspace, operation)?);
     Ok(())
@@ -309,6 +321,10 @@ pub fn manage_cache(
                 "Cleared {removed} bytes from the local Bazel artifact cache."
             ))
         }
+        CacheOperation::Purge => {
+            purge_paths(&config, &paths)?;
+            Ok("Purged this workspace's generated Bazel state and executables. Shared cached artifacts remain available.".into())
+        }
     }
 }
 
@@ -336,6 +352,12 @@ pub fn status(config: &Config, paths: &CachePaths) -> Result<String> {
         paths.binaries.display(),
         paths.runtime_dir.display()
     );
+    if let Some(directory) = &paths.repository_contents_cache {
+        description.push_str(&format!(
+            "\nRepository contents cache: {} (Bazel age GC; outside artifact byte limit)",
+            directory.display()
+        ));
+    }
     let summary = fs::read(paths.workspace_root.join("last-build.json"))
         .ok()
         .and_then(|contents| serde_json::from_slice::<serde_json::Value>(&contents).ok());
@@ -450,13 +472,47 @@ pub fn clear(paths: &CachePaths) -> Result<u64> {
     Ok(bytes)
 }
 
+/// Remove compiled outputs and materialized executables while retaining
+/// generated graphs, Cargo resolution, repository downloads, and Bazel servers.
 pub fn clean_workspace(config: &Config, workspace: &Path) -> Result<()> {
     let paths = CachePaths::new(config, workspace)?;
     clean_paths(config, &paths)
 }
 
+/// Explicitly discard this workspace's mutable state after stopping its servers.
+/// Shared cached artifacts and provisioned runtimes are preserved.
+pub fn purge_workspace(config: &Config, workspace: &Path) -> Result<()> {
+    let paths = CachePaths::new(config, workspace)?;
+    purge_paths(config, &paths)
+}
+
 fn clean_paths(config: &Config, paths: &CachePaths) -> Result<()> {
     let _lock = paths.lock_workspace()?;
+    validate_managed_state(paths)?;
+    let output_bases = managed_output_bases(paths)?;
+    if !output_bases.is_empty() {
+        let executable = crate::runtime::ensure_bazel(config, paths)?;
+        for output_base in output_bases {
+            run_maintenance(&executable, paths, &output_base, "clean")?;
+        }
+    }
+    // Delete binaries only after every clean completed. Never purge state as
+    // a fallback while a server may still be using it.
+    remove_managed_directory(&paths.binaries)?;
+    Ok(())
+}
+
+fn purge_paths(config: &Config, paths: &CachePaths) -> Result<()> {
+    let _lock = paths.lock_workspace()?;
+    validate_managed_state(paths)?;
+    shutdown_servers(config, paths)?;
+    for directory in [&paths.workspace_root, &paths.binaries] {
+        remove_managed_directory(directory)?;
+    }
+    Ok(())
+}
+
+fn validate_managed_state(paths: &CachePaths) -> Result<()> {
     let managed_root = paths.root.parent().context("cache root has no parent")?;
     for directory in [&paths.workspace_root, &paths.binaries] {
         for parent in directory
@@ -471,16 +527,16 @@ fn clean_paths(config: &Config, paths: &CachePaths) -> Result<()> {
             }
         }
     }
-    shutdown_servers(config, paths)?;
-    // Validated generated paths only, never Cargo's pre-existing target tree.
-    for directory in [&paths.workspace_root, &paths.binaries] {
-        if directory.exists() {
-            if fs::symlink_metadata(directory)?.file_type().is_symlink() {
-                bail!("refusing to clean symlinked Bazel state");
-            }
-            make_managed_directories_writable(directory)?;
-            fs::remove_dir_all(directory).context("cleaning generated Bazel build state")?;
+    Ok(())
+}
+
+fn remove_managed_directory(directory: &Path) -> Result<()> {
+    if directory.exists() {
+        if fs::symlink_metadata(directory)?.file_type().is_symlink() {
+            bail!("refusing to clean symlinked Bazel state");
         }
+        make_managed_directories_writable(directory)?;
+        fs::remove_dir_all(directory).context("cleaning generated Bazel build state")?;
     }
     Ok(())
 }
@@ -512,8 +568,44 @@ fn make_managed_directories_writable(path: &Path) -> Result<()> {
 /// Shut down each managed server before deleting those directories, including
 /// servers belonging to previous generated build-request workspaces.
 fn shutdown_servers(config: &Config, paths: &CachePaths) -> Result<()> {
-    if !paths.output_user_root.exists() {
+    let output_bases = managed_output_bases(paths)?;
+    if output_bases.is_empty() {
         return Ok(());
+    }
+    let executable = crate::runtime::ensure_bazel(config, paths)?;
+    for output_base in output_bases {
+        run_maintenance(&executable, paths, &output_base, "shutdown")?;
+    }
+    Ok(())
+}
+
+fn has_output_state(output_base: &Path) -> Result<bool> {
+    let mut present = false;
+    for name in ["server", "execroot", "action_cache"] {
+        match fs::symlink_metadata(output_base.join(name)) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    bail!("refusing symlinked Bazel output state");
+                }
+                present = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspecting managed Bazel outputs"),
+        }
+    }
+    Ok(present)
+}
+
+fn managed_output_bases(paths: &CachePaths) -> Result<Vec<PathBuf>> {
+    if !paths.output_user_root.exists() {
+        // symlink_metadata also detects a dangling symlink.
+        if fs::symlink_metadata(&paths.output_user_root)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            bail!("refusing symlinked Bazel output state");
+        }
+        return Ok(Vec::new());
     }
     if fs::symlink_metadata(&paths.output_user_root)?
         .file_type()
@@ -522,59 +614,69 @@ fn shutdown_servers(config: &Config, paths: &CachePaths) -> Result<()> {
         bail!("refusing symlinked Bazel output state");
     }
     let mut output_bases = Vec::new();
-    if paths.output_user_root.join("server").is_dir() {
+    if has_output_state(&paths.output_user_root)? {
         output_bases.push(paths.output_user_root.clone());
     }
     for entry in fs::read_dir(&paths.output_user_root)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() && entry.path().join("server").is_dir() {
+        let bootstrap = entry.file_name() == "bootstrap";
+        if bootstrap && entry.file_type()?.is_symlink() {
+            bail!("refusing symlinked Bazel bootstrap state");
+        }
+        // Current bootstrap state and historical request-scoped servers.
+        if entry.file_type()?.is_dir()
+            && (bootstrap || entry.path().join("server").is_dir())
+            && has_output_state(&entry.path())?
+        {
             output_bases.push(entry.path());
         }
     }
-    if output_bases.is_empty() {
-        return Ok(());
-    }
-    let executable = crate::runtime::ensure_bazel(config, paths)?;
-    for output_base in output_bases {
-        let shutdown_workspace = shutdown_workspace(paths, &output_base)?;
-        let mut command = Command::new(&executable);
-        let mut output_base_arg = std::ffi::OsString::from("--output_base=");
-        output_base_arg.push(&output_base);
-        let mut output_user_root_arg = std::ffi::OsString::from("--output_user_root=");
-        output_user_root_arg.push(paths.root.join("server"));
-        let mut child = command
-            .args([
-                output_user_root_arg,
-                output_base_arg,
-                "--ignore_all_rc_files".into(),
-            ])
-            .arg("shutdown")
-            .current_dir(&shutdown_workspace)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("stopping the managed Bazel server before cleaning")?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(status) = child.try_wait()? {
-                if !status.success() {
-                    bail!("Bazel server shutdown failed; preserving build state");
-                }
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("Bazel server shutdown timed out; preserving build state");
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-    Ok(())
+    Ok(output_bases)
 }
 
-fn shutdown_workspace(paths: &CachePaths, output_base: &Path) -> Result<PathBuf> {
+fn run_maintenance(
+    executable: &Path,
+    paths: &CachePaths,
+    output_base: &Path,
+    operation: &str,
+) -> Result<()> {
+    let workspace = maintenance_workspace(paths, output_base)?;
+    let mut command = Command::new(executable);
+    command
+        .args(crate::runtime::startup_args(paths, output_base)?)
+        .arg(operation);
+    if operation == "clean" {
+        command.arg("--async=false");
+    }
+    let mut child = command
+        .current_dir(&workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("running managed Bazel maintenance")?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!(
+                    "Bazel {operation} failed; preserving generated state and materialized executables"
+                );
+            }
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "Bazel {operation} timed out; preserving generated state and materialized executables"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn maintenance_workspace(paths: &CachePaths, output_base: &Path) -> Result<PathBuf> {
     // Bootstrap and commands retain independent servers and generated graphs.
     // Matching each workspace avoids restarting a JVM simply to stop it.
     let graph_root = if output_base == paths.output_user_root.join("bootstrap") {
@@ -591,7 +693,7 @@ fn shutdown_workspace(paths: &CachePaths, output_base: &Path) -> Result<PathBuf>
             .map(|metadata| metadata.file_type().is_symlink())
             .unwrap_or(false)
         {
-            bail!("refusing a symlinked shutdown workspace");
+            bail!("refusing a symlinked maintenance workspace");
         }
     }
     if generated_workspace.join("MODULE.bazel").is_file() {
@@ -601,7 +703,7 @@ fn shutdown_workspace(paths: &CachePaths, output_base: &Path) -> Result<PathBuf>
 
     // Missing old graphs still need a module so Bazel uses the requested
     // output_base instead of entering batch mode and leaving its JVM alive.
-    let minimal = paths.workspace_root.join(".shutdown-workspace");
+    let minimal = paths.workspace_root.join(".maintenance-workspace");
     ensure_plain_directory(&minimal)?;
     let module = minimal.join("MODULE.bazel");
     match OpenOptions::new()
@@ -609,13 +711,13 @@ fn shutdown_workspace(paths: &CachePaths, output_base: &Path) -> Result<PathBuf>
         .create_new(true)
         .open(&module)
     {
-        Ok(mut file) => file.write_all(b"module(name = \"xtask_shutdown\")\n")?,
+        Ok(mut file) => file.write_all(b"module(name = \"xtask_maintenance\")\n")?,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             if fs::symlink_metadata(&module)?.file_type().is_symlink() {
-                bail!("refusing a symlinked shutdown workspace module");
+                bail!("refusing a symlinked maintenance workspace module");
             }
         }
-        Err(error) => return Err(error).context("creating the shutdown workspace module"),
+        Err(error) => return Err(error).context("creating the maintenance workspace module"),
     }
     Ok(minimal)
 }
@@ -623,6 +725,123 @@ fn shutdown_workspace(paths: &CachePaths, output_base: &Path) -> Result<PathBuf>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_contents_cache_is_shared_only_when_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let one = root.path().join("one");
+        let two = root.path().join("two");
+        fs::create_dir(&one).unwrap();
+        fs::create_dir(&two).unwrap();
+        let mut disabled_config = Config::default();
+        disabled_config.bazel.repository_contents_cache = false;
+        let disabled = CachePaths::under(&cache, &disabled_config, &one).unwrap();
+        disabled.ensure().unwrap();
+        assert!(disabled.repository_contents_cache.is_none());
+        assert!(
+            !disabled_config
+                .local_bazel_args(&disabled)
+                .iter()
+                .any(|argument| {
+                    argument
+                        .to_string_lossy()
+                        .starts_with("--repo_contents_cache=")
+                })
+        );
+        assert!(!disabled.root.join("repository-contents-v1").exists());
+        let mut config = Config::default();
+        config.bazel.repository_contents_cache = true;
+        let first = CachePaths::under(&cache, &config, &one).unwrap();
+        let second = CachePaths::under(&cache, &config, &two).unwrap();
+        first.ensure().unwrap();
+        second.ensure().unwrap();
+        assert_eq!(
+            first.repository_contents_cache,
+            second.repository_contents_cache
+        );
+        assert_ne!(first.workspace_root, second.workspace_root);
+        assert!(
+            first
+                .repository_contents_cache
+                .as_ref()
+                .unwrap()
+                .starts_with(&first.root)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_contents_cache_rejects_symlinks_and_regular_files() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.bazel.repository_contents_cache = true;
+        let paths = CachePaths::under(&root.path().join("cache"), &config, root.path()).unwrap();
+        fs::create_dir_all(&paths.root).unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), "unrelated").unwrap();
+        let directory = paths.repository_contents_cache.as_ref().unwrap();
+        symlink(&outside, directory).unwrap();
+        assert!(paths.ensure().is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep")).unwrap(),
+            "unrelated"
+        );
+        fs::remove_file(directory).unwrap();
+        fs::write(directory, "not a directory").unwrap();
+        assert!(paths.ensure().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_contents_survive_artifact_maintenance_clean_and_purge() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let receipt = root.path().join("maintenance.receipt");
+        let mut config = fake_maintenance(root.path(), &receipt, false);
+        config.bazel.repository_contents_cache = true;
+        let paths = CachePaths::under(&root.path().join("cache"), &config, root.path()).unwrap();
+        populate_maintenance_state(&paths);
+        let repository = paths
+            .repository_contents_cache
+            .as_ref()
+            .unwrap()
+            .join("entry");
+        fs::create_dir(&repository).unwrap();
+        fs::write(repository.join("compiler"), "shared extracted toolchain").unwrap();
+        fs::set_permissions(&repository, fs::Permissions::from_mode(0o555)).unwrap();
+        symlink(
+            &repository,
+            paths.output_user_root.join("external/toolchain"),
+        )
+        .unwrap();
+        fs::create_dir(paths.artifact_cache.join("cas")).unwrap();
+        fs::write(paths.artifact_cache.join("cas/blob"), "artifact").unwrap();
+        assert_eq!(prune(&paths, 0).unwrap(), 8);
+        fs::write(paths.artifact_cache.join("cas/blob"), "artifact").unwrap();
+        assert_eq!(clear(&paths).unwrap(), 8);
+        clean_paths(&config, &paths).unwrap();
+        assert!(
+            paths
+                .output_user_root
+                .join("external/toolchain")
+                .is_symlink()
+        );
+        purge_paths(&config, &paths).unwrap();
+        assert!(!paths.workspace_root.exists());
+        assert_eq!(
+            fs::read_to_string(repository.join("compiler")).unwrap(),
+            "shared extracted toolchain"
+        );
+        assert_eq!(
+            fs::metadata(&repository).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        // Let TempDir remove the intentionally immutable fixture after verifying purge.
+        fs::set_permissions(repository, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     #[test]
     fn mutable_checkout_state_is_isolated_but_artifacts_are_shared() {
@@ -700,16 +919,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn cleaning_stops_command_and_bootstrap_servers_in_their_workspaces() {
+    fn purging_stops_command_and_bootstrap_servers_in_their_workspaces() {
         use crate::config::BazelConfig;
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("bazel");
         let receipt = root.path().join("shutdown.receipt");
         let receipt_arg = receipt.to_string_lossy().replace('\'', "'\"'\"'");
-        fs::write(&executable, format!("#!/bin/sh\nif [ \"$1\" = '--version' ]; then printf 'bazel 8.4.2\\n'; else printf '%s|%s\\n' \"$PWD\" \"$2\" >> '{receipt_arg}'; fi\n")).unwrap();
+        fs::write(&executable, format!("#!/bin/sh\nif [ \"$1\" = '--version' ]; then printf 'bazel 8.4.2\\n'; else output_base=''; for arg; do case \"$arg\" in --output_base=*) output_base=\"$arg\" ;; esac; done; printf '%s|%s\\n' \"$PWD\" \"$output_base\" >> '{receipt_arg}'; fi\n")).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let config = Config {
+            build: Default::default(),
             bazel: BazelConfig {
                 executable: Some(executable),
                 ..Default::default()
@@ -734,7 +954,7 @@ mod tests {
         );
         fs::create_dir(paths.artifact_cache.join("cas")).unwrap();
         fs::write(paths.artifact_cache.join("cas/keep"), b"cached").unwrap();
-        clean_paths(&config, &paths).unwrap();
+        purge_paths(&config, &paths).unwrap();
         assert_eq!(fs::read_to_string(receipt).unwrap(), expected);
         assert!(!paths.workspace_root.exists());
         assert!(paths.artifact_cache.join("cas/keep").exists());
@@ -749,9 +969,10 @@ mod tests {
         let executable = root.path().join("bazel");
         let receipt = root.path().join("shutdown.receipt");
         let receipt_arg = receipt.to_string_lossy().replace('\'', "'\"'\"'");
-        fs::write(&executable, format!("#!/bin/sh\nif [ \"$1\" = '--version' ]; then printf 'bazel 8.4.2\\n'; else printf '%s|%s\\n' \"$PWD\" \"$2\" >> '{receipt_arg}'; case \"$2\" in */bootstrap) exit 1 ;; esac; fi\n")).unwrap();
+        fs::write(&executable, format!("#!/bin/sh\nif [ \"$1\" = '--version' ]; then printf 'bazel 8.4.2\\n'; else output_base=''; for arg; do case \"$arg\" in --output_base=*) output_base=\"$arg\" ;; esac; done; printf '%s|%s\\n' \"$PWD\" \"$output_base\" >> '{receipt_arg}'; case \"$output_base\" in */bootstrap) exit 1 ;; esac; fi\n")).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let config = Config {
+            build: Default::default(),
             bazel: BazelConfig {
                 executable: Some(executable),
                 ..Default::default()
@@ -775,7 +996,7 @@ mod tests {
             paths.output_user_root.join("bootstrap").display()
         );
         fs::write(paths.binaries.join("xtask"), b"binary").unwrap();
-        assert!(clean_paths(&config, &paths).is_err());
+        assert!(purge_paths(&config, &paths).is_err());
         assert_eq!(fs::read_to_string(receipt).unwrap(), expected);
         assert!(paths.output_user_root.join("server").is_dir());
         assert!(paths.output_user_root.join("bootstrap/server").is_dir());
@@ -786,7 +1007,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn cleaning_removes_readonly_generated_directories_without_chmodding_sources() {
+    fn purging_removes_readonly_generated_directories_without_chmodding_sources() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let config = Config::default();
@@ -801,7 +1022,7 @@ mod tests {
         fs::set_permissions(&source, fs::Permissions::from_mode(0o555)).unwrap();
         std::os::unix::fs::symlink(&source, generated.join("source-link")).unwrap();
         fs::set_permissions(&generated, fs::Permissions::from_mode(0o555)).unwrap();
-        clean_paths(&config, &paths).unwrap();
+        purge_paths(&config, &paths).unwrap();
         assert!(!paths.workspace_root.exists());
         assert_eq!(
             fs::metadata(&source).unwrap().permissions().mode() & 0o777,
@@ -817,6 +1038,7 @@ mod tests {
         use crate::config::{BazelConfig, CacheConfig};
         let root = tempfile::tempdir().unwrap();
         let config = Config {
+            build: Default::default(),
             bazel: BazelConfig {
                 cache: CacheConfig {
                     directory: Some(root.path().join("artifacts")),
@@ -836,5 +1058,199 @@ mod tests {
         assert!(FileExt::try_lock_exclusive(&other).is_err());
         drop(shared);
         FileExt::try_lock_exclusive(&other).unwrap();
+    }
+    #[cfg(unix)]
+    fn fake_maintenance(root: &Path, receipt: &Path, fail_bootstrap: bool) -> Config {
+        use crate::config::BazelConfig;
+        use std::os::unix::fs::PermissionsExt;
+        let executable = root.join("maintenance-bazel");
+        let quoted_receipt = receipt.to_string_lossy().replace('\'', "'\"'\"'");
+        let failure = if fail_bootstrap {
+            "case \"$output_base\" in */bootstrap) exit 1 ;; esac\n"
+        } else {
+            ""
+        };
+        fs::write(&executable, format!("#!/bin/sh\nif [ \"$1\" = '--version' ]; then printf 'bazel 8.4.2\\n'; exit 0; fi\noutput_base=''; operation=''; for arg; do case \"$arg\" in --output_base=*) output_base=${{arg#--output_base=}} ;; clean|shutdown) operation=$arg ;; esac; done\n[ -f MODULE.bazel ] && [ -n \"$output_base\" ] || exit 1\nprintf '%s|%s|%s\\n' \"$PWD\" \"$output_base\" \"$operation\" >> '{quoted_receipt}'\n{failure}if [ \"$operation\" = clean ]; then rm -rf \"$output_base/execroot\" \"$output_base/action_cache\"; fi\n")).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        Config {
+            build: Default::default(),
+            bazel: BazelConfig {
+                executable: Some(executable),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    fn populate_maintenance_state(paths: &CachePaths) -> (PathBuf, PathBuf) {
+        paths.ensure().unwrap();
+        let normal = paths.workspace_root.join("workspace");
+        let bootstrap = paths.workspace_root.join("bootstrap/workspace");
+        for (workspace, base) in [
+            (&normal, paths.output_user_root.clone()),
+            (&bootstrap, paths.output_user_root.join("bootstrap")),
+        ] {
+            fs::create_dir_all(workspace).unwrap();
+            fs::write(workspace.join("MODULE.bazel"), "module(name='fixture')\n").unwrap();
+            for child in ["server", "execroot", "action_cache", "external"] {
+                fs::create_dir_all(base.join(child)).unwrap();
+                fs::write(base.join(child).join("keep"), "state").unwrap();
+            }
+        }
+        fs::create_dir_all(paths.workspace_root.join("requests/known")).unwrap();
+        fs::write(
+            paths.workspace_root.join("requests/known/resolved.json"),
+            "resolution",
+        )
+        .unwrap();
+        fs::write(paths.binaries.join("xtask"), "binary").unwrap();
+        (normal, bootstrap)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_clean_preserves_graphs_resolution_repositories_servers_and_artifacts() {
+        let root = tempfile::tempdir().unwrap();
+        let receipt = root.path().join("maintenance.receipt");
+        let config = fake_maintenance(root.path(), &receipt, false);
+        let paths = CachePaths::under(&root.path().join("cache"), &config, root.path()).unwrap();
+        let (normal, bootstrap) = populate_maintenance_state(&paths);
+        fs::create_dir(paths.artifact_cache.join("cas")).unwrap();
+        fs::write(paths.artifact_cache.join("cas/keep"), "artifact").unwrap();
+        let legacy = root.path().join("cache/targets/legacy");
+        fs::write(&legacy, "Cargo target state").unwrap();
+        clean_paths(&config, &paths).unwrap();
+        assert!(!paths.binaries.exists());
+        for (workspace, base) in [
+            (&normal, paths.output_user_root.clone()),
+            (&bootstrap, paths.output_user_root.join("bootstrap")),
+        ] {
+            assert!(workspace.join("MODULE.bazel").is_file());
+            assert!(base.join("server/keep").is_file());
+            assert!(base.join("external/keep").is_file());
+            assert!(!base.join("execroot").exists());
+            assert!(!base.join("action_cache").exists());
+        }
+        assert!(
+            paths
+                .workspace_root
+                .join("requests/known/resolved.json")
+                .is_file()
+        );
+        assert_eq!(fs::read_to_string(legacy).unwrap(), "Cargo target state");
+        assert_eq!(
+            fs::read_to_string(paths.artifact_cache.join("cas/keep")).unwrap(),
+            "artifact"
+        );
+        let expected = format!(
+            "{}|{}|clean\n{}|{}|clean\n",
+            fs::canonicalize(normal).unwrap().display(),
+            paths.output_user_root.display(),
+            fs::canonicalize(bootstrap).unwrap().display(),
+            paths.output_user_root.join("bootstrap").display()
+        );
+        assert_eq!(fs::read_to_string(receipt).unwrap(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_bootstrap_clean_preserves_materialized_binaries_and_generated_state() {
+        let root = tempfile::tempdir().unwrap();
+        let receipt = root.path().join("maintenance.receipt");
+        let config = fake_maintenance(root.path(), &receipt, true);
+        let paths = CachePaths::under(&root.path().join("cache"), &config, root.path()).unwrap();
+        let (normal, bootstrap) = populate_maintenance_state(&paths);
+        assert!(clean_paths(&config, &paths).is_err());
+        assert!(paths.binaries.join("xtask").is_file());
+        assert!(normal.join("MODULE.bazel").is_file());
+        assert!(bootstrap.join("MODULE.bazel").is_file());
+        assert!(
+            paths
+                .workspace_root
+                .join("requests/known/resolved.json")
+                .is_file()
+        );
+        assert!(
+            paths
+                .output_user_root
+                .join("bootstrap/execroot/keep")
+                .is_file()
+        );
+        assert!(paths.output_user_root.join("server/keep").is_file());
+        assert_eq!(fs::read_to_string(receipt).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn clean_without_outputs_preserves_resolution_without_provisioning_runtime() {
+        use crate::config::BazelConfig;
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            build: Default::default(),
+            bazel: BazelConfig {
+                executable: Some(root.path().join("missing-bazel")),
+                ..Default::default()
+            },
+        };
+        let paths = CachePaths::under(&root.path().join("cache"), &config, root.path()).unwrap();
+        paths.ensure().unwrap();
+        fs::create_dir_all(paths.workspace_root.join("requests/known")).unwrap();
+        fs::write(
+            paths.workspace_root.join("requests/known/resolved.json"),
+            "resolution",
+        )
+        .unwrap();
+        fs::write(paths.binaries.join("xtask"), "binary").unwrap();
+        clean_paths(&config, &paths).unwrap();
+        assert!(!paths.binaries.exists());
+        assert!(
+            paths
+                .workspace_root
+                .join("requests/known/resolved.json")
+                .is_file()
+        );
+        assert_eq!(fs::read_dir(&paths.runtime_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_missing_graph_uses_a_confined_minimal_module() {
+        let root = tempfile::tempdir().unwrap();
+        let receipt = root.path().join("maintenance.receipt");
+        let config = fake_maintenance(root.path(), &receipt, false);
+        let paths = CachePaths::under(&root.path().join("cache"), &config, root.path()).unwrap();
+        paths.ensure().unwrap();
+        fs::create_dir_all(paths.output_user_root.join("server")).unwrap();
+        fs::create_dir_all(paths.output_user_root.join("execroot")).unwrap();
+        clean_paths(&config, &paths).unwrap();
+        assert!(
+            paths
+                .workspace_root
+                .join(".maintenance-workspace/MODULE.bazel")
+                .is_file()
+        );
+        assert!(paths.output_user_root.join("server").is_dir());
+        assert!(!paths.output_user_root.join("execroot").exists());
+        assert!(fs::read_to_string(receipt).unwrap().ends_with("|clean\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_rejects_a_symlinked_output_base_before_removing_binaries() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let paths = CachePaths::under(&root.path().join("cache"), &config, root.path()).unwrap();
+        paths.ensure().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("valuable.rs"), "source").unwrap();
+        fs::write(paths.binaries.join("xtask"), "binary").unwrap();
+        fs::remove_dir(&paths.output_user_root).unwrap();
+        std::os::unix::fs::symlink(&source, &paths.output_user_root).unwrap();
+        assert!(clean_paths(&config, &paths).is_err());
+        assert!(paths.binaries.join("xtask").is_file());
+        assert_eq!(
+            fs::read_to_string(source.join("valuable.rs")).unwrap(),
+            "source"
+        );
     }
 }

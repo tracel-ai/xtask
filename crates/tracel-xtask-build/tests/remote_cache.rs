@@ -183,11 +183,8 @@ fn child_stage() {
     let summary = fs::read(engine.paths().workspace_root.join("last-build.json"))
         .expect("build metrics must be recorded");
     fs::write(required_env("XTASK_REMOTE_CACHE_OBSERVATION"), summary).unwrap();
-    let clean = BuildRequest::from_cargo_args(&["clean"], &workspace, None).unwrap();
-    assert!(
-        engine.execute(&clean).unwrap().success(),
-        "output cleaning must succeed"
-    );
+    let config = tracel_xtask_build::config::Config::load(&workspace, &workspace).unwrap();
+    tracel_xtask_build::cache::purge_workspace(&config, &workspace).unwrap();
     shutdown.1 = false;
 }
 
@@ -196,8 +193,10 @@ struct Shutdown<'a>(&'a Engine, bool);
 impl Drop for Shutdown<'_> {
     fn drop(&mut self) {
         if self.1 {
-            if let Ok(clean) = BuildRequest::from_cargo_args(&["clean"], self.0.workspace(), None) {
-                let _ = self.0.execute(&clean);
+            if let Ok(config) =
+                tracel_xtask_build::config::Config::load(self.0.workspace(), self.0.workspace())
+            {
+                let _ = tracel_xtask_build::cache::purge_workspace(&config, self.0.workspace());
             }
         }
     }

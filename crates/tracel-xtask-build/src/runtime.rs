@@ -2,6 +2,7 @@
 
 use std::{
     env,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
@@ -15,6 +16,38 @@ use sha2::{Digest, Sha256};
 use crate::{cache::CachePaths, config::Config};
 
 pub const BAZEL_VERSION: &str = "8.4.2";
+
+/// Keep every server invocation on the same startup settings. Bazel relocates
+/// its install/repository caches beneath output_user_root; its JVM temporary
+/// directory also needs an explicit location when the cache lives on a volume.
+pub fn startup_args(paths: &CachePaths, output_base: &Path) -> Result<Vec<OsString>> {
+    let temporary = paths.root.join("tmp/bazel-jvm");
+    for directory in [paths.root.join("tmp"), temporary.clone()] {
+        if fs::symlink_metadata(&directory)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            bail!("refusing a symlinked Bazel JVM temporary directory");
+        }
+        fs::create_dir_all(&directory)
+            .context("creating the managed Bazel JVM temporary directory")?;
+        if fs::symlink_metadata(&directory)?.file_type().is_symlink() {
+            bail!("refusing a symlinked Bazel JVM temporary directory");
+        }
+    }
+    let mut user_root = OsString::from("--output_user_root=");
+    user_root.push(paths.root.join("server"));
+    let mut base = OsString::from("--output_base=");
+    base.push(output_base);
+    let mut jvm_temporary = OsString::from("--host_jvm_args=-Djava.io.tmpdir=");
+    jvm_temporary.push(temporary);
+    Ok(vec![
+        "--ignore_all_rc_files".into(),
+        user_root,
+        base,
+        jvm_temporary,
+    ])
+}
 
 /// Bazel includes a failing credential helper's raw stderr in exceptions. This
 /// wrapper keeps those diagnostics private and discards stdout on failure.
@@ -258,6 +291,41 @@ mod tests {
     }
 
     #[test]
+    fn startup_paths_include_managed_jvm_temporary_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let paths = CachePaths::under(&root.path().join("cache with spaces"), &config, root.path())
+            .unwrap();
+        let normal = startup_args(&paths, &paths.output_user_root).unwrap();
+        let bootstrap = startup_args(&paths, &paths.output_user_root.join("bootstrap")).unwrap();
+        assert_eq!(normal[0], "--ignore_all_rc_files");
+        assert_eq!(normal[1], bootstrap[1]);
+        assert_ne!(normal[2], bootstrap[2]);
+        assert_eq!(normal[3], bootstrap[3]);
+        assert!(
+            normal[3]
+                .to_string_lossy()
+                .ends_with("cache with spaces/bazel/tmp/bazel-jvm")
+        );
+        assert!(paths.root.join("tmp/bazel-jvm").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_rejects_symlinked_temporary_parent_before_writing() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let paths = CachePaths::under(&root.path().join("cache"), &config, root.path()).unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&paths.root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, paths.root.join("tmp")).unwrap();
+        assert!(startup_args(&paths, &paths.output_user_root).is_err());
+        assert!(!outside.join("bazel-jvm").exists());
+    }
+
+    #[test]
     fn corrupt_runtime_is_rejected_before_execution() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("bazel");
@@ -295,6 +363,7 @@ mod tests {
         .unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         let config = Config {
+            build: Default::default(),
             bazel: BazelConfig {
                 cache: CacheConfig {
                     mode: CacheMode::Remote,

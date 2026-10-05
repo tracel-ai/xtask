@@ -4,8 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +31,12 @@ pub(crate) struct Package {
     #[serde(default)]
     pub authors: Vec<String>,
     pub description: Option<String>,
+    pub homepage: Option<String>,
+    pub repository: Option<String>,
+    pub license: Option<String>,
+    pub license_file: Option<String>,
+    pub readme: Option<String>,
+    pub rust_version: Option<String>,
     pub links: Option<String>,
     pub targets: Vec<Target>,
     pub dependencies: Vec<Dependency>,
@@ -76,14 +85,36 @@ pub(crate) struct Node {
     pub id: String,
     pub deps: Vec<Edge>,
     pub features: Vec<String>,
+    #[serde(default)]
+    pub contexts: BTreeMap<CompilationContext, UnitNode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CompilationContext {
+    Target,
+    Host,
+}
+impl CompilationContext {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::Host => "host",
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct UnitNode {
+    pub features: Vec<String>,
+    pub deps: Vec<Edge>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Edge {
     pub name: String,
     pub pkg: String,
     pub dep_kinds: Vec<DepKind>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DepKind {
     pub kind: Option<String>,
     pub target: Option<String>,
@@ -96,13 +127,37 @@ pub(crate) fn cargo_metadata(
     no_deps: bool,
     offline: bool,
 ) -> Result<Metadata> {
+    cargo_metadata_for_platform(manifest, cwd, toolchain, no_deps, offline, None)
+}
+
+// The graph guard accepts user flags only when declared dependency predicates
+// keep their unflagged truth values. Make discovery independent of inherited
+// flags and API environment overrides, rather than resolving a different graph.
+fn unflagged_dependency_query(command: &mut Command) {
+    command
+        .env_remove("RUSTFLAGS")
+        .env("CARGO_ENCODED_RUSTFLAGS", "");
+}
+
+fn cargo_metadata_for_platform(
+    manifest: Option<&Path>,
+    cwd: &Path,
+    toolchain: Option<&str>,
+    no_deps: bool,
+    offline: bool,
+    platform: Option<&str>,
+) -> Result<Metadata> {
     let mut command = Command::new("cargo");
+    unflagged_dependency_query(&mut command);
     if let Some(toolchain) = toolchain {
         command.arg(format!("+{toolchain}"));
     }
     command.args(["metadata", "--format-version", "1"]);
     if let Some(manifest) = manifest {
         command.arg("--manifest-path").arg(manifest);
+    }
+    if let Some(platform) = platform {
+        command.arg("--filter-platform").arg(platform);
     }
     if no_deps {
         command.arg("--no-deps");
@@ -206,6 +261,33 @@ pub(crate) fn resolve_selected(
     request: &BuildRequest,
     directory: &Path,
 ) -> Result<Metadata> {
+    let mut rustc = Command::new("rustc");
+    if let Some(toolchain) = &request.toolchain {
+        rustc.arg(format!("+{toolchain}"));
+    }
+    let output = rustc.arg("-vV").current_dir(&request.cwd).output()?;
+    if !output.status.success() {
+        bail!("cannot discover the active Rust host for Cargo dependency resolution");
+    }
+    let version = String::from_utf8(output.stdout)?;
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .context("Rust compiler host triple missing")?;
+    resolve_selected_for_target(
+        metadata,
+        request,
+        directory,
+        request.target.as_deref().unwrap_or(host),
+    )
+}
+
+pub(crate) fn resolve_selected_for_target(
+    metadata: &Metadata,
+    request: &BuildRequest,
+    directory: &Path,
+    target: &str,
+) -> Result<Metadata> {
     fs::create_dir_all(directory)?;
     let selected = selected_packages(metadata, request)?;
     let mut dependencies = toml::map::Map::new();
@@ -213,11 +295,11 @@ pub(crate) fn resolve_selected(
     for package in &selected {
         let mut dep = toml::map::Map::new();
         dep.insert("package".into(), toml::Value::String(package.name.clone()));
-        let dependency_path = if !package
-            .targets
-            .iter()
-            .any(|t| t.kind.iter().any(|k| k == "lib" || k == "proc-macro"))
-        {
+        let dependency_path = if !package.targets.iter().any(|t| {
+            t.kind
+                .iter()
+                .any(|k| k == "lib" || k == "rlib" || k == "proc-macro")
+        }) {
             let projection = directory.join("binary-roots").join(&package.name);
             project_binary_resolution(package, &projection)?;
             binary_projections.insert(projection.join("Cargo.toml"), (*package).clone());
@@ -262,7 +344,12 @@ pub(crate) fn resolve_selected(
             format!("root_{}", dependencies.len()),
             toml::Value::Table(dep),
         );
-        if request.operation == BuildOperation::Test || request.tests || request.all_targets {
+        if request.operation == BuildOperation::Test
+            || request.tests
+            || request.all_targets
+            || request.examples
+            || !request.example_names.is_empty()
+        {
             for dependency in &package.dependencies {
                 if dependency.kind.as_deref() != Some("dev") {
                     continue;
@@ -321,25 +408,37 @@ pub(crate) fn resolve_selected(
     } else if request.locked {
         bail!("--locked requires a Cargo.lock in the source workspace");
     }
-    let mut resolved = cargo_metadata(
+    // Metadata otherwise fetches dependencies of every target platform, even
+    // when no selected action can use them. Cargo tree below still supplies
+    // authoritative active features and rejects distinct compilation contexts.
+    let mut resolved = cargo_metadata_for_platform(
         Some(&directory.join("Cargo.toml")),
         directory,
         request.toolchain.as_deref(),
         false,
         request.offline,
+        Some(target),
     )?;
-    // Cargo metadata merges resolver-v2/v3 host and target features. Refuse
-    // distinct unit contexts rather than compiling that merged feature set.
+    // Cargo deduplicates package ID + features + CompileKind, and still prints
+    // each incoming edge. An explicit target keeps Target(host-triple) distinct
+    // from Host even when the two units have identical features. Expanding every
+    // dependency path with --no-dedupe is exponential on large diamond graphs.
+    // Retain each context's first expansion plus every reference edge instead.
     let mut tree = Command::new("cargo");
+    unflagged_dependency_query(&mut tree);
     if let Some(toolchain) = &request.toolchain {
         tree.arg(format!("+{toolchain}"));
     }
     tree.args([
         "tree",
         "--prefix",
-        "depth",
+        "indent",
+        "--charset",
+        "ascii",
+        "--color",
+        "never",
         "--format",
-        "|{p}|{f}",
+        "|{p}|{f}|",
         "--edges",
         "normal,build",
         "--locked",
@@ -347,135 +446,23 @@ pub(crate) fn resolve_selected(
     if request.offline {
         tree.arg("--offline");
     }
-    if let Some(target) = &request.target {
-        tree.arg("--target").arg(target);
-    }
-    let output = tree
-        .current_dir(directory)
-        .output()
-        .context("inspecting Cargo compilation feature contexts")?;
+    tree.arg("--target").arg(target);
+    let output = bounded_tree_output(
+        tree.current_dir(directory),
+        directory,
+        Duration::from_secs(120),
+        64 * 1024 * 1024,
+        2 * 1024 * 1024,
+        None,
+    )
+    .context("inspecting Cargo compilation feature contexts")?;
     if !output.status.success() {
         bail!(
             "Cargo compilation feature inspection failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let mut contexts = BTreeMap::new();
-    let mut active_edges = BTreeSet::new();
-    let mut stack: Vec<String> = Vec::new();
-    for line in String::from_utf8(output.stdout)?.lines() {
-        if let Some((depth, remaining)) = line.split_once('|') {
-            let (package, features) = remaining
-                .split_once('|')
-                .context("Cargo tree package delimiter missing")?;
-            let depth: usize = depth
-                .parse()
-                .context("Cargo tree dependency depth missing")?;
-            if depth > stack.len() {
-                bail!("Cargo tree dependency depths are inconsistent");
-            }
-            stack.truncate(depth);
-            if let Some(parent) = stack.last() {
-                active_edges.insert((parent.clone(), package.to_owned()));
-            }
-            stack.push(package.to_owned());
-            let features = features.trim_end_matches(" (*)").trim();
-            if let Some(previous) = contexts.insert(package.to_owned(), features.to_owned()) {
-                if previous != features {
-                    bail!(
-                        "package '{package}' has distinct host/target feature sets; select XTASK_BUILD_BACKEND=cargo until separate Cargo compilation units are supported"
-                    );
-                }
-            }
-        }
-    }
-    let mut active_packages = BTreeSet::new();
-    let mut active_names = BTreeMap::new();
-    for package in &resolved.packages {
-        let prefix = format!("{} v{}", package.name, package.version);
-        let active = contexts
-            .iter()
-            .filter(|(name, _)| name.as_str() == prefix || name.starts_with(&format!("{prefix} ")))
-            .collect::<Vec<_>>();
-        if active.is_empty() {
-            continue;
-        }
-        if active.len() != 1 {
-            bail!(
-                "package '{prefix}' has ambiguous Cargo source contexts; select XTASK_BUILD_BACKEND=cargo"
-            );
-        }
-        active_packages.insert(package.id.clone());
-        active_names.insert(package.id.clone(), active[0].0.clone());
-        let features: BTreeSet<_> = active[0]
-            .1
-            .split(',')
-            .filter(|f| !f.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let node = resolved
-            .resolve
-            .as_mut()
-            .unwrap()
-            .nodes
-            .iter_mut()
-            .find(|n| n.id == package.id)
-            .context("Cargo feature node missing")?;
-        // cargo tree supplies the selected platform's actual unit features;
-        // metadata includes inactive platforms. Distinct host/target contexts
-        // were rejected above, so this remaining projection is unambiguous.
-        node.features = features.into_iter().collect();
-    }
-    // Do not make inactive dependencies direct roots of crate_universe: doing
-    // that would activate their optional features again in the external graph.
-    resolved
-        .packages
-        .retain(|package| active_packages.contains(&package.id));
-    let nodes = &mut resolved.resolve.as_mut().unwrap().nodes;
-    nodes.retain(|node| active_packages.contains(&node.id));
-    for node in nodes {
-        let package = resolved
-            .packages
-            .iter()
-            .find(|p| p.id == node.id)
-            .context("active Cargo package missing")?;
-        let mut active_optional: BTreeSet<String> = node.features.iter().cloned().collect();
-        for feature in &node.features {
-            for item in package.features.get(feature).into_iter().flatten() {
-                if let Some(alias) = item.strip_prefix("dep:") {
-                    active_optional.insert(alias.into());
-                } else if let Some((alias, _)) = item.split_once('/') {
-                    if !alias.ends_with('?') {
-                        active_optional.insert(alias.into());
-                    }
-                }
-            }
-        }
-        node.deps.retain_mut(|edge| {
-            let Some(child) = resolved.packages.iter().find(|p| p.id == edge.pkg) else {
-                return false;
-            };
-            if !active_edges.contains(&(
-                active_names[&node.id].clone(),
-                active_names[&edge.pkg].clone(),
-            )) {
-                return false;
-            }
-            edge.dep_kinds.retain(|kind| {
-                package.dependencies.iter().any(|d| {
-                    d.name == child.name
-                        && d.rename
-                            .as_deref()
-                            .is_none_or(|alias| sanitize(alias) == edge.name)
-                        && d.kind.as_deref().unwrap_or("normal")
-                            == kind.kind.as_deref().unwrap_or("normal")
-                        && d.target == kind.target
-                        && (!d.optional || active_optional.contains(d.alias()))
-                })
-            });
-            !edge.dep_kinds.is_empty()
-        });
-    }
+    project_compilation_units(&mut resolved, &String::from_utf8(output.stdout)?)?;
     if lock.exists() {
         let pinned: toml::Value = toml::from_str(&fs::read_to_string(&lock)?)?;
         let entries = pinned
@@ -508,7 +495,11 @@ pub(crate) fn resolve_selected(
         if let Some(original) = remap.get(&node.id) {
             node.id = original.clone();
         }
-        for edge in &mut node.deps {
+        for edge in node
+            .deps
+            .iter_mut()
+            .chain(node.contexts.values_mut().flat_map(|u| &mut u.deps))
+        {
             if let Some(original) = remap.get(&edge.pkg) {
                 edge.pkg = original.clone();
             }
@@ -533,7 +524,12 @@ pub(crate) fn resolve_selected(
         .unwrap()
         .clone();
     // Add dev edges back to their source package for generated test rules.
-    if request.operation == BuildOperation::Test || request.tests || request.all_targets {
+    if request.operation == BuildOperation::Test
+        || request.tests
+        || request.all_targets
+        || request.examples
+        || !request.example_names.is_empty()
+    {
         for package in selected {
             let Some(node) = resolved
                 .resolve
@@ -555,14 +551,29 @@ pub(crate) fn resolve_selected(
                     sanitize(dependency.alias())
                 );
                 if let Some(edge) = root_node.deps.iter().find(|edge| edge.name == alias) {
-                    node.deps.push(Edge {
+                    let dev_edge = Edge {
                         name: dependency.alias().replace('-', "_"),
                         pkg: edge.pkg.clone(),
                         dep_kinds: vec![DepKind {
                             kind: Some("dev".into()),
                             target: None,
                         }],
-                    });
+                    };
+                    node.deps.push(dev_edge.clone());
+                    // The synthetic root resolves dev dependencies in the same
+                    // target configuration as tests/examples of this package.
+                    let context = if package
+                        .targets
+                        .iter()
+                        .any(|t| t.kind.iter().any(|k| k == "proc-macro"))
+                    {
+                        CompilationContext::Host
+                    } else {
+                        CompilationContext::Target
+                    };
+                    if let Some(unit) = node.contexts.get_mut(&context) {
+                        unit.deps.push(dev_edge);
+                    }
                 }
             }
         }
@@ -575,6 +586,424 @@ pub(crate) fn resolve_selected(
         .nodes
         .retain(|n| n.id != root);
     Ok(resolved)
+}
+
+#[cfg(unix)]
+fn resolve_group_kill(candidates: &[PathBuf]) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    candidates
+        .iter()
+        .find(|path| {
+            path.is_absolute()
+                && fs::metadata(path).is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                })
+        })
+        .cloned()
+        .context("an executable Unix kill utility is required before native feature inspection; use XTASK_BUILD_BACKEND=cargo")
+}
+
+// Deduplicated output is linear in active nodes/edges. File-backed capture
+// avoids reader threads that could hang on inherited pipes after Cargo exits.
+// Guard both elapsed time and bytes, then kill/reap the isolated process group.
+fn bounded_tree_output(
+    command: &mut Command,
+    directory: &Path,
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    kill_candidates: Option<&[PathBuf]>,
+) -> Result<Output> {
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            command,
+            directory,
+            timeout,
+            stdout_limit,
+            stderr_limit,
+            kill_candidates,
+        );
+        bail!(
+            "native Cargo feature inspection requires Unix process groups; use XTASK_BUILD_BACKEND=cargo"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
+        // Prefer standard locations, then PATH for Unix layouts such as NixOS.
+        // Resolve and validate before spawning Cargo, so absent tools cannot
+        // leave helpers running after a later timeout. Tests inject candidates
+        // directly instead of mutating process-global PATH.
+        let current_directory =
+            std::env::current_dir().context("resolving Unix kill utility cwd")?;
+        let candidates = kill_candidates.map(<[PathBuf]>::to_vec).unwrap_or_else(|| {
+            let mut paths = vec![PathBuf::from("/bin/kill"), PathBuf::from("/usr/bin/kill")];
+            if let Some(path) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&path).map(|entry| {
+                    if entry.is_absolute() {
+                        entry.join("kill")
+                    } else {
+                        current_directory.join(entry).join("kill")
+                    }
+                }));
+            }
+            paths
+        });
+        let group_kill = resolve_group_kill(&candidates)?;
+        struct Captures {
+            stdout: PathBuf,
+            stderr: PathBuf,
+        }
+        impl Drop for Captures {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.stdout);
+                let _ = fs::remove_file(&self.stderr);
+            }
+        }
+        static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let sequence = NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed);
+        let prefix = format!(".cargo-tree-{}-{nonce}-{sequence}", std::process::id());
+        let captures = Captures {
+            stdout: directory.join(format!("{prefix}.stdout")),
+            stderr: directory.join(format!("{prefix}.stderr")),
+        };
+        let create = |path: &Path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+        };
+        command
+            .process_group(0)
+            .stdout(create(&captures.stdout)?)
+            .stderr(create(&captures.stderr)?);
+        let mut child = command.spawn()?;
+        // Close the parent's capture descriptors; only subprocesses retain them.
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let started = Instant::now();
+        let status: Result<_> = (|| loop {
+            let stdout_bytes = fs::metadata(&captures.stdout)?.len();
+            let stderr_bytes = fs::metadata(&captures.stderr)?.len();
+            if stdout_bytes > stdout_limit as u64 || stderr_bytes > stderr_limit as u64 {
+                let (stream, limit) = if stdout_bytes > stdout_limit as u64 {
+                    ("stdout", stdout_limit)
+                } else {
+                    ("stderr", stderr_limit)
+                };
+                bail!(
+                    "Cargo tree {stream} exceeded {limit} bytes; use XTASK_BUILD_BACKEND=cargo for this dependency graph"
+                );
+            }
+            if started.elapsed() >= timeout {
+                bail!(
+                    "Cargo tree exceeded its {} second limit; use XTASK_BUILD_BACKEND=cargo for this dependency graph",
+                    timeout.as_secs_f64()
+                );
+            }
+            if let Some(status) = child.try_wait()? {
+                break Ok(status);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        })();
+        // Also tear down helpers after a successful parent exit: a wrapper can
+        // exit while a background child still owns the capture descriptors.
+        let group = format!("-{}", child.id());
+        let group_result = Command::new(&group_kill)
+            .args(["-KILL", "--", &group])
+            .env("LC_ALL", "C")
+            .output();
+        // Exit can race with kill. Always wait to reap Cargo itself.
+        let _ = child.kill();
+        let _ = child.wait();
+        let group_output = group_result.context("Cargo tree process-group teardown tool failed")?;
+        if !group_output.status.success()
+            && !String::from_utf8_lossy(&group_output.stderr)
+                .to_ascii_lowercase()
+                .contains("no such process")
+        {
+            bail!("Cargo tree process-group teardown failed; use XTASK_BUILD_BACKEND=cargo");
+        }
+        let read_capture = |path: &Path, limit: usize, stream: &str| -> Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            fs::File::open(path)?
+                .take(limit as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > limit {
+                bail!(
+                    "Cargo tree {stream} exceeded {limit} bytes; use XTASK_BUILD_BACKEND=cargo for this dependency graph"
+                );
+            }
+            Ok(bytes)
+        };
+        Ok(Output {
+            status: status?,
+            stdout: read_capture(&captures.stdout, stdout_limit, "stdout")?,
+            stderr: read_capture(&captures.stderr, stderr_limit, "stderr")?,
+        })
+    }
+}
+
+#[derive(Default)]
+struct CargoUnits {
+    features: BTreeMap<(String, CompilationContext), BTreeSet<String>>,
+    edges: BTreeSet<(
+        String,
+        CompilationContext,
+        String,
+        CompilationContext,
+        String,
+    )>,
+}
+fn parse_compilation_units(output: &str) -> Result<CargoUnits> {
+    struct Parent {
+        name: String,
+        context: CompilationContext,
+        build_dependencies: bool,
+    }
+    let mut result = CargoUnits::default();
+    let mut parents: Vec<Parent> = vec![];
+    let mut expanded = BTreeSet::new();
+    for line in output.lines().filter(|line| !line.is_empty()) {
+        if let Some(prefix) = line.strip_suffix("[build-dependencies]") {
+            if prefix.len() % 4 != 0 {
+                bail!("Cargo tree build dependency indentation is inconsistent");
+            }
+            let depth = prefix.len() / 4;
+            parents.truncate(depth + 1);
+            let parent = parents
+                .get_mut(depth)
+                .context("Cargo tree build dependency parent missing")?;
+            parent.build_dependencies = true;
+            continue;
+        }
+        let (fields, suffix) = line
+            .rsplit_once('|')
+            .context("Cargo tree package terminator missing")?;
+        let reference = match suffix.trim() {
+            "" => false,
+            "(*)" => true,
+            suffix => bail!("unrecognized Cargo tree package suffix '{suffix}'"),
+        };
+        let (prefix_and_package, features) = fields
+            .rsplit_once('|')
+            .context("Cargo tree feature delimiter missing")?;
+        // The package delimiter follows ASCII tree indentation, whose width is
+        // exactly four characters per level (including the branch marker).
+        let mut delimiter = 0;
+        while ["    ", "|   ", "|-- ", "`-- "]
+            .iter()
+            .any(|segment| prefix_and_package[delimiter..].starts_with(segment))
+        {
+            delimiter += 4;
+        }
+        if !prefix_and_package[delimiter..].starts_with('|') {
+            bail!("Cargo tree package delimiter missing: {line}");
+        }
+        let depth = delimiter / 4;
+        if depth > parents.len() {
+            bail!("Cargo tree dependency depths are inconsistent at depth {depth}: {line}");
+        }
+        parents.truncate(depth);
+        let displayed = &prefix_and_package[delimiter + 1..];
+        let proc_macro = displayed.contains(" (proc-macro)");
+        let name = displayed.replace(" (proc-macro)", "");
+        let context = if proc_macro
+            || parents
+                .last()
+                .is_some_and(|p| p.context == CompilationContext::Host || p.build_dependencies)
+        {
+            CompilationContext::Host
+        } else {
+            CompilationContext::Target
+        };
+        if let Some(parent) = parents.last() {
+            result.edges.insert((
+                parent.name.clone(),
+                parent.context,
+                name.clone(),
+                context,
+                if parent.build_dependencies {
+                    "build"
+                } else {
+                    "normal"
+                }
+                .into(),
+            ));
+        }
+        let enabled: BTreeSet<_> = features
+            .split(',')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if let Some(previous) = result
+            .features
+            .insert((name.clone(), context), enabled.clone())
+        {
+            if previous != enabled {
+                bail!(
+                    "package '{name}' has distinct feature sets within its {} compilation configuration",
+                    context.suffix()
+                );
+            }
+        }
+        let key = (name.clone(), context);
+        if reference {
+            if !expanded.contains(&key) {
+                bail!(
+                    "Cargo tree referenced '{name}' before expanding its {} compilation configuration; use XTASK_BUILD_BACKEND=cargo",
+                    context.suffix()
+                );
+            }
+        } else {
+            expanded.insert(key);
+        }
+        parents.push(Parent {
+            name,
+            context,
+            build_dependencies: false,
+        });
+    }
+    Ok(result)
+}
+
+fn project_compilation_units(metadata: &mut Metadata, output: &str) -> Result<()> {
+    let units = parse_compilation_units(output)?;
+    let mut active_names = BTreeMap::new();
+    let mut active_ids = BTreeSet::new();
+    for package in &metadata.packages {
+        let prefix = format!("{} v{}", package.name, package.version);
+        let names: BTreeSet<_> = units
+            .features
+            .keys()
+            .filter(|(name, _)| {
+                if package.source.is_none() {
+                    name == &format!(
+                        "{prefix} ({})",
+                        package.manifest_path.parent().unwrap().display()
+                    )
+                } else if package
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.starts_with("registry+") || s.starts_with("sparse+"))
+                {
+                    name == &prefix
+                } else {
+                    let source = package
+                        .source
+                        .as_deref()
+                        .unwrap()
+                        .trim_start_matches("git+");
+                    let reference = source.rsplit_once('#').map_or(source, |(url, _)| url);
+                    name.starts_with(&format!("{prefix} ({reference}#"))
+                }
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        if names.len() != 1 {
+            bail!("package '{prefix}' has ambiguous Cargo source contexts");
+        }
+        active_names.insert(package.id.clone(), names.into_iter().next().unwrap());
+        active_ids.insert(package.id.clone());
+    }
+    metadata.packages.retain(|p| active_ids.contains(&p.id));
+    let packages: BTreeMap<_, _> = metadata
+        .packages
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+    let nodes = &mut metadata
+        .resolve
+        .as_mut()
+        .context("Cargo resolution missing")?
+        .nodes;
+    nodes.retain(|n| active_ids.contains(&n.id));
+    for node in nodes {
+        let package = packages[&node.id.as_str()];
+        let name = &active_names[&node.id];
+        for context in [CompilationContext::Target, CompilationContext::Host] {
+            let Some(features) = units.features.get(&(name.clone(), context)) else {
+                continue;
+            };
+            let mut active_optional = features.clone();
+            for feature in features {
+                for item in package.features.get(feature).into_iter().flatten() {
+                    if let Some(alias) = item.strip_prefix("dep:") {
+                        active_optional.insert(alias.into());
+                    } else if let Some((alias, _)) = item.split_once('/') {
+                        if !alias.ends_with('?') {
+                            active_optional.insert(alias.into());
+                        }
+                    }
+                }
+            }
+            let mut deps = node.deps.clone();
+            deps.retain_mut(|edge| {
+                let Some(child) = packages.get(edge.pkg.as_str()) else {
+                    return false;
+                };
+                let proc_macro = child
+                    .targets
+                    .iter()
+                    .any(|t| t.kind.iter().any(|k| k == "proc-macro"));
+                edge.dep_kinds.retain(|kind| {
+                    let kind_name = kind.kind.as_deref().unwrap_or("normal");
+                    let child_context = if kind_name == "build" || proc_macro {
+                        CompilationContext::Host
+                    } else {
+                        context
+                    };
+                    units.edges.contains(&(
+                        name.clone(),
+                        context,
+                        active_names[&edge.pkg].clone(),
+                        child_context,
+                        kind_name.into(),
+                    )) && package.dependencies.iter().any(|dependency| {
+                        dependency.name == child.name
+                            && dependency.alias().replace('-', "_") == edge.name
+                            && dependency.kind.as_deref().unwrap_or("normal") == kind_name
+                            && dependency.target == kind.target
+                            && (!dependency.optional
+                                || active_optional.contains(dependency.alias()))
+                    })
+                });
+                !edge.dep_kinds.is_empty()
+            });
+            node.contexts.insert(
+                context,
+                UnitNode {
+                    features: features.iter().cloned().collect(),
+                    deps,
+                },
+            );
+        }
+        node.features = node
+            .contexts
+            .get(&CompilationContext::Target)
+            .or_else(|| node.contexts.get(&CompilationContext::Host))
+            .context("active Cargo unit missing")?
+            .features
+            .clone();
+        node.deps = node
+            .contexts
+            .values()
+            .flat_map(|unit| unit.deps.iter().cloned())
+            .fold(Vec::new(), |mut deps, edge| {
+                if !deps.contains(&edge) {
+                    deps.push(edge);
+                }
+                deps
+            });
+    }
+    Ok(())
 }
 
 pub(crate) fn workspace_resolver(root: &Path) -> Result<String> {
@@ -1162,6 +1591,12 @@ fn static_package(manifest: &Path) -> Result<Package> {
         edition: "2021".into(),
         authors: vec![],
         description: None,
+        homepage: None,
+        repository: None,
+        license: None,
+        license_file: None,
+        readme: None,
+        rust_version: None,
         links: None,
         targets: vec![],
         dependencies,
@@ -1172,6 +1607,295 @@ fn static_package(manifest: &Path) -> Result<Package> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deduped_diamonds_preserve_all_edges_and_both_identical_parent_contexts() {
+        let parsed = parse_compilation_units(concat!(
+            "|root v0.1.0||\n",
+            "|-- |bridge v0.1.0||\n",
+            "|   `-- |leaf v0.1.0|application|\n",
+            "|-- |left v0.1.0||\n",
+            "|   `-- |bridge v0.1.0|| (*)\n",
+            "|-- |right v0.1.0||\n",
+            "|   `-- |bridge v0.1.0|| (*)\n",
+            "|-- |macros v0.1.0 (proc-macro)||\n",
+            "|   `-- |bridge v0.1.0||\n",
+            "|       `-- |leaf v0.1.0|host|\n",
+            "|-- |other_macros v0.1.0 (proc-macro)||\n",
+            "|   `-- |bridge v0.1.0|| (*)\n",
+            "[build-dependencies]\n",
+            "`-- |bridge v0.1.0|| (*)\n",
+        ))
+        .unwrap();
+        for context in [CompilationContext::Target, CompilationContext::Host] {
+            assert!(parsed.features[&("bridge v0.1.0".into(), context)].is_empty());
+            assert!(parsed.edges.contains(&(
+                "bridge v0.1.0".into(),
+                context,
+                "leaf v0.1.0".into(),
+                context,
+                "normal".into(),
+            )));
+        }
+        assert_eq!(
+            parsed.features[&("leaf v0.1.0".into(), CompilationContext::Target)],
+            BTreeSet::from(["application".into()])
+        );
+        assert_eq!(
+            parsed.features[&("leaf v0.1.0".into(), CompilationContext::Host)],
+            BTreeSet::from(["host".into()])
+        );
+        for parent in ["left", "right"] {
+            assert!(parsed.edges.contains(&(
+                format!("{parent} v0.1.0"),
+                CompilationContext::Target,
+                "bridge v0.1.0".into(),
+                CompilationContext::Target,
+                "normal".into(),
+            )));
+        }
+        assert!(parsed.edges.contains(&(
+            "other_macros v0.1.0".into(),
+            CompilationContext::Host,
+            "bridge v0.1.0".into(),
+            CompilationContext::Host,
+            "normal".into(),
+        )));
+        assert!(parsed.edges.contains(&(
+            "root v0.1.0".into(),
+            CompilationContext::Target,
+            "bridge v0.1.0".into(),
+            CompilationContext::Host,
+            "build".into(),
+        )));
+    }
+
+    #[test]
+    fn deduped_reference_cannot_reuse_the_other_compilation_context() {
+        let error = parse_compilation_units(concat!(
+            "|root v0.1.0||\n",
+            "|-- |bridge v0.1.0||\n",
+            "|   `-- |leaf v0.1.0||\n",
+            "`-- |macros v0.1.0 (proc-macro)||\n",
+            "    `-- |bridge v0.1.0|| (*)\n",
+        ))
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("before expanding its host"));
+    }
+
+    #[test]
+    fn deduped_reference_cannot_union_different_features() {
+        let error = parse_compilation_units(concat!(
+            "|root v0.1.0||\n",
+            "|-- |leaf v0.1.0|a|\n",
+            "`-- |leaf v0.1.0|b| (*)\n",
+        ))
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("distinct feature sets"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_kill_resolver_skips_missing_nonexecutables_and_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let nonexecutable = root.join("not-executable");
+        fs::write(&nonexecutable, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&nonexecutable, fs::Permissions::from_mode(0o600)).unwrap();
+        let directory = root.join("directory");
+        fs::create_dir(&directory).unwrap();
+        let executable = root.join("kill");
+        fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let candidates = [
+            root.join("missing"),
+            nonexecutable,
+            directory,
+            executable.clone(),
+        ];
+        assert_eq!(resolve_group_kill(&candidates).unwrap(), executable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_group_kill_fails_before_spawning_cargo() {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let nonexecutable = root.join("not-executable");
+        fs::write(&nonexecutable, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&nonexecutable, fs::Permissions::from_mode(0o600)).unwrap();
+        let marker = root.join("cargo-was-spawned");
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "printf started > \"$1\"", "resolver-fixture"])
+            .arg(&marker);
+        let error = bounded_tree_output(
+            &mut command,
+            root,
+            Duration::from_secs(5),
+            1024,
+            1024,
+            Some(&[root.join("missing"), nonexecutable]),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("executable Unix kill utility"));
+        assert!(
+            !marker.exists(),
+            "Cargo started before group teardown was available"
+        );
+        assert_eq!(
+            fs::read_dir(root).unwrap().count(),
+            1,
+            "no capture files created before tool validation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_tree_output_terminates_and_reaps_timeouts() {
+        let temporary = tempfile::tempdir().unwrap();
+        let pid_file = temporary.path().join("pid");
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "sleep 30 & printf '%s %s' $$ $! > \"$1\"; wait",
+                "resolver-fixture",
+            ])
+            .arg(&pid_file);
+        let started = Instant::now();
+        let error = bounded_tree_output(
+            &mut command,
+            temporary.path(),
+            Duration::from_millis(100),
+            1024,
+            1024,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("limit"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        if pid_file.exists() {
+            let pids = fs::read_to_string(pid_file).unwrap();
+            for pid in pids.split_whitespace() {
+                let output = Command::new("ps")
+                    .args(["-o", "stat=", "-p", pid])
+                    .output()
+                    .unwrap();
+                let state = String::from_utf8(output.stdout).unwrap();
+                assert!(
+                    state.trim().is_empty() || state.trim().starts_with('Z'),
+                    "resolver or inherited-handle child {pid} remained running: {state}"
+                );
+            }
+            assert_eq!(
+                fs::read_dir(temporary.path()).unwrap().count(),
+                1,
+                "capture files must be removed on failure"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_tree_output_terminates_inherited_handle_children_after_success() {
+        let temporary = tempfile::tempdir().unwrap();
+        let pid_file = temporary.path().join("pid");
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "sleep 30 & printf '%s' $! > \"$1\"; exit 0",
+                "resolver-fixture",
+            ])
+            .arg(&pid_file);
+        let output = bounded_tree_output(
+            &mut command,
+            temporary.path(),
+            Duration::from_secs(5),
+            1024,
+            1024,
+            None,
+        )
+        .unwrap();
+        assert!(output.status.success());
+        let pid = fs::read_to_string(pid_file).unwrap();
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            state.trim().is_empty() || state.trim().starts_with('Z'),
+            "inherited-handle child {pid} remained running: {state}"
+        );
+        assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_tree_output_terminates_on_output_limit_and_captures_both_streams() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "while :; do printf '0123456789abcdef'; done"]);
+        let started = Instant::now();
+        let error = bounded_tree_output(
+            &mut command,
+            temporary.path(),
+            Duration::from_secs(5),
+            1024,
+            1024,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("stdout exceeded 1024"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'out'; printf 'err' >&2"]);
+        let output = bounded_tree_output(
+            &mut command,
+            temporary.path(),
+            Duration::from_secs(5),
+            1024,
+            1024,
+            None,
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"out");
+        assert_eq!(output.stderr, b"err");
+        assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn ascii_tree_branches_preserve_host_features_and_build_edges() {
+        let parsed = parse_compilation_units("|root v0.1.0||\n|-- |flags v0.1.0|target|\n|   `-- |leaf v0.1.0||\n|-- |macros v0.1.0 (proc-macro)||\n|   `-- |flags v0.1.0|host|\n|       `-- |leaf v0.1.0||\n`-- |app v0.1.0||\n    [build-dependencies]\n    `-- |flags v0.1.0|host|\n        `-- |leaf v0.1.0||\n").unwrap();
+        assert_eq!(
+            parsed.features[&("flags v0.1.0".into(), CompilationContext::Target)],
+            BTreeSet::from(["target".into()])
+        );
+        assert_eq!(
+            parsed.features[&("flags v0.1.0".into(), CompilationContext::Host)],
+            BTreeSet::from(["host".into()])
+        );
+        assert!(parsed.edges.contains(&(
+            "app v0.1.0".into(),
+            CompilationContext::Target,
+            "flags v0.1.0".into(),
+            CompilationContext::Host,
+            "build".into()
+        )));
+        assert!(parsed.edges.contains(&(
+            "flags v0.1.0".into(),
+            CompilationContext::Host,
+            "leaf v0.1.0".into(),
+            CompilationContext::Host,
+            "normal".into()
+        )));
+    }
     #[test]
     fn inactive_optional_alias_does_not_keep_a_normal_edge_active_as_build_dependency() {
         let temp = tempfile::tempdir().unwrap();
@@ -1213,7 +1937,218 @@ mod tests {
         assert_eq!(extra.dep_kinds[0].kind.as_deref(), Some("build"));
     }
     #[test]
-    fn resolution_rejects_merged_host_target_features() {
+    fn dependency_queries_override_ambient_compiler_flags_without_global_env_changes() {
+        let mut command = Command::new("not-executed");
+        command
+            .env("RUSTFLAGS", "--cfg=old")
+            .env("CARGO_ENCODED_RUSTFLAGS", "--cfg=old")
+            .env("RUSTUP_TOOLCHAIN", "stable");
+        unflagged_dependency_query(&mut command);
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "RUSTFLAGS" && value.is_none())
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "CARGO_ENCODED_RUSTFLAGS"
+                    && value == Some(std::ffi::OsStr::new("")))
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "RUSTUP_TOOLCHAIN"
+                    && value == Some(std::ffi::OsStr::new("stable")))
+        );
+    }
+
+    #[test]
+    fn explicit_rlib_uses_its_original_library_manifest_for_resolution() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn selected() {}\n").unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='explicit-rlib'\nversion='0.1.0'\nedition='2021'\n[lib]\ncrate-type=['rlib']\n[features]\ndefault=['chosen']\nchosen=[]\n[workspace]\n",
+        )
+        .unwrap();
+        let discovery = cargo_metadata(None, root, None, true, true).unwrap();
+        let request =
+            BuildRequest::from_cargo_args(&["build", "--lib", "--offline"], root, None).unwrap();
+        let resolution = root.join("resolved");
+        let resolved = resolve_selected(&discovery, &request, &resolution).unwrap();
+        let package = resolved
+            .packages
+            .iter()
+            .find(|p| p.name == "explicit-rlib")
+            .unwrap();
+        assert_eq!(package.manifest_path, root.join("Cargo.toml"));
+        assert_eq!(package.targets[0].kind, ["rlib"]);
+        assert!(!resolution.join("binary-roots").exists());
+        let node = resolved
+            .resolve
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|n| n.id == package.id)
+            .unwrap();
+        assert!(node.features.iter().any(|feature| feature == "chosen"));
+    }
+
+    #[test]
+    fn resolution_preserves_deduped_diamond_adjacency() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        const LAYERS: usize = 12;
+        let mut members = vec!["app".to_owned(), "leaf".to_owned()];
+        for level in 0..LAYERS {
+            for side in ["left", "right"] {
+                members.push(format!("layer_{level}_{side}"));
+            }
+        }
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[workspace]\nmembers={members:?}\nresolver='2'\n"),
+        )
+        .unwrap();
+        for name in &members {
+            fs::create_dir_all(root.join(name).join("src")).unwrap();
+            fs::write(root.join(name).join("src/lib.rs"), "").unwrap();
+        }
+        fs::write(
+            root.join("leaf/Cargo.toml"),
+            "[package]\nname='leaf'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        for level in 0..LAYERS {
+            for side in ["left", "right"] {
+                let name = format!("layer_{level}_{side}");
+                let dependencies = if level == 0 {
+                    "leaf={path='../leaf'}\n".to_owned()
+                } else {
+                    let previous = level - 1;
+                    format!(
+                        "layer_{previous}_left={{path='../layer_{previous}_left'}}\nlayer_{previous}_right={{path='../layer_{previous}_right'}}\n"
+                    )
+                };
+                fs::write(
+                    root.join(&name).join("Cargo.toml"),
+                    format!(
+                        "[package]\nname='{name}'\nversion='0.1.0'\n[dependencies]\n{dependencies}"
+                    ),
+                )
+                .unwrap();
+            }
+        }
+        let last = LAYERS - 1;
+        fs::write(root.join("app/Cargo.toml"), format!("[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nlayer_{last}_left={{path='../layer_{last}_left'}}\nlayer_{last}_right={{path='../layer_{last}_right'}}\n")).unwrap();
+        let discovery = cargo_metadata(None, root, None, true, true).unwrap();
+        let request =
+            BuildRequest::from_cargo_args(&["build", "-p", "app", "--offline"], root, None)
+                .unwrap();
+        let resolved = resolve_selected(&discovery, &request, &root.join("resolved")).unwrap();
+        assert_eq!(resolved.packages.len(), 2 * LAYERS + 2);
+        let nodes = &resolved.resolve.as_ref().unwrap().nodes;
+        assert_eq!(nodes.len(), 2 * LAYERS + 2);
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| node.contexts[&CompilationContext::Target].deps.len())
+                .sum::<usize>(),
+            4 * LAYERS
+        );
+        assert!(nodes.iter().all(|node| node.contexts.len() == 1));
+    }
+
+    #[test]
+    fn resolution_keeps_identical_parent_features_separate_across_host_target_diamonds() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let names = ["app", "bridge", "leaf", "left", "right", "macros"];
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[workspace]\nmembers={names:?}\nresolver='2'\n"),
+        )
+        .unwrap();
+        for name in names {
+            fs::create_dir_all(root.join(name).join("src")).unwrap();
+            fs::write(root.join(name).join("src/lib.rs"), "").unwrap();
+        }
+        fs::write(root.join("app/Cargo.toml"), "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nbridge={path='../bridge'}\nleft={path='../left'}\nright={path='../right'}\nleaf={path='../leaf',features=['application']}\nmacros={path='../macros'}\n[build-dependencies]\nbridge={path='../bridge'}\nleaf={path='../leaf',features=['host']}\n").unwrap();
+        fs::write(root.join("app/build.rs"), "fn main(){}").unwrap();
+        fs::write(
+            root.join("leaf/Cargo.toml"),
+            "[package]\nname='leaf'\nversion='0.1.0'\n[features]\napplication=[]\nhost=[]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("bridge/Cargo.toml"),
+            "[package]\nname='bridge'\nversion='0.1.0'\n[dependencies]\nleaf={path='../leaf'}\n",
+        )
+        .unwrap();
+        fs::write(root.join("macros/Cargo.toml"), "[package]\nname='macros'\nversion='0.1.0'\n[lib]\nproc-macro=true\n[dependencies]\nbridge={path='../bridge'}\nleaf={path='../leaf',features=['host']}\n").unwrap();
+        for name in ["left", "right"] {
+            fs::write(root.join(name).join("Cargo.toml"), format!("[package]\nname='{name}'\nversion='0.1.0'\n[dependencies]\nbridge={{path='../bridge'}}\n")).unwrap();
+        }
+        let discovery = cargo_metadata(None, root, None, true, true).unwrap();
+        let request =
+            BuildRequest::from_cargo_args(&["build", "-p", "app", "--offline"], root, None)
+                .unwrap();
+        let resolved = resolve_selected(&discovery, &request, &root.join("resolved")).unwrap();
+        let package = |name: &str| resolved.packages.iter().find(|p| p.name == name).unwrap();
+        let node = |name: &str| {
+            resolved
+                .resolve
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|n| n.id == package(name).id)
+                .unwrap()
+        };
+        let bridge = node("bridge");
+        assert_eq!(bridge.contexts.len(), 2);
+        for context in [CompilationContext::Target, CompilationContext::Host] {
+            assert!(bridge.contexts[&context].features.is_empty());
+            assert_eq!(bridge.contexts[&context].deps[0].pkg, package("leaf").id);
+        }
+        assert_eq!(
+            node("leaf").contexts[&CompilationContext::Target].features,
+            ["application"]
+        );
+        assert_eq!(
+            node("leaf").contexts[&CompilationContext::Host].features,
+            ["host"]
+        );
+        for name in ["left", "right"] {
+            assert_eq!(
+                node(name).contexts[&CompilationContext::Target].deps[0].pkg,
+                package("bridge").id
+            );
+        }
+        assert!(
+            node("macros").contexts[&CompilationContext::Host]
+                .deps
+                .iter()
+                .any(|edge| edge.pkg == package("bridge").id)
+        );
+        assert!(
+            node("app").contexts[&CompilationContext::Target]
+                .deps
+                .iter()
+                .any(|edge| edge.pkg == package("bridge").id
+                    && edge
+                        .dep_kinds
+                        .iter()
+                        .any(|kind| kind.kind.as_deref() == Some("build")))
+        );
+    }
+
+    #[test]
+    fn resolution_preserves_distinct_host_target_features() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(
@@ -1236,12 +2171,33 @@ mod tests {
         let request =
             BuildRequest::from_cargo_args(&["build", "-p", "app", "--offline"], root, None)
                 .unwrap();
-        let error = resolve_selected(&discovery, &request, &root.join("resolved")).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("distinct host/target feature sets")
-        );
+        let resolved = resolve_selected(&discovery, &request, &root.join("resolved")).unwrap();
+        let flags = resolved
+            .packages
+            .iter()
+            .find(|p| p.name == "flags")
+            .unwrap();
+        let node = resolved
+            .resolve
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|n| n.id == flags.id)
+            .unwrap();
+        assert_eq!(node.contexts[&CompilationContext::Target].features, ["a"]);
+        assert_eq!(node.contexts[&CompilationContext::Host].features, ["b"]);
+        let app = resolved.packages.iter().find(|p| p.name == "app").unwrap();
+        let app_node = resolved
+            .resolve
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|n| n.id == app.id)
+            .unwrap();
+        let edges = &app_node.contexts[&CompilationContext::Target].deps;
+        assert_eq!(edges.iter().flat_map(|e| &e.dep_kinds).count(), 2);
     }
     #[test]
     fn resolution_projects_active_features_and_prunes_inactive_dependencies() {

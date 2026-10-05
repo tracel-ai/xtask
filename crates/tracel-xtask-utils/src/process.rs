@@ -130,6 +130,34 @@ pub fn run_process_for_workspace<'a>(
     ignore_log: Option<&str>,
     ignore_msg: Option<&str>,
 ) -> anyhow::Result<()> {
+    run_process_for_workspace_outcome(
+        name,
+        args,
+        envs,
+        excluded,
+        group_regexp,
+        group_name,
+        error_msg,
+        ignore_log,
+        ignore_msg,
+    )
+    .map(|_| ())
+}
+
+// Preserve legacy ignored-error handling while exposing actual exit success
+// to compilation-history callers. An ignored failure must not seed history.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_process_for_workspace_outcome<'a>(
+    name: &str,
+    args: &[&'a str],
+    envs: Option<HashMap<&str, &str>>,
+    excluded: &'a [String],
+    group_regexp: Option<&str>,
+    group_name: Option<&str>,
+    error_msg: &str,
+    ignore_log: Option<&str>,
+    ignore_msg: Option<&str>,
+) -> anyhow::Result<bool> {
     let group_rx: Option<Regex> = group_regexp.map(|r| Regex::new(r).unwrap());
     // split the args between cargo args and binary args so that we can extend the cargo args
     // and then append the binary args back.
@@ -231,9 +259,9 @@ pub fn run_process_for_workspace<'a>(
         if close_group {
             endgroup!();
         }
-        anyhow::Ok(())
+        anyhow::Ok(status.success())
     } else {
-        return_process_error(error_msg, status, signal)
+        return_process_error(error_msg, status, signal).map(|_| false)
     }
 }
 
@@ -250,9 +278,29 @@ pub fn run_process_for_package(
     ignore_log: Option<&str>,
     ignore_msg: Option<&str>,
 ) -> anyhow::Result<()> {
+    run_process_for_package_outcome(
+        name, package, args, envs, excluded, only, error_msg, ignore_log, ignore_msg,
+    )
+    .map(|_| ())
+}
+
+// Preserve legacy ignored-error handling while exposing actual exit success
+// to compilation-history callers. An ignored failure must not seed history.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_process_for_package_outcome(
+    name: &str,
+    package: &String,
+    args: &[&str],
+    envs: Option<HashMap<&str, &str>>,
+    excluded: &[String],
+    only: &[String],
+    error_msg: &str,
+    ignore_log: Option<&str>,
+    ignore_msg: Option<&str>,
+) -> anyhow::Result<bool> {
     if excluded.contains(package) || (!only.is_empty() && !only.contains(package)) {
         group_info!("Skip '{}' because it has been excluded!", package);
-        return anyhow::Ok(());
+        return anyhow::Ok(false);
     }
     let joined_args = args.join(" ");
     group_info!("Command line: cargo {}", &joined_args);
@@ -333,9 +381,9 @@ pub fn run_process_for_package(
         .expect("process wait should succeed after child process has started");
 
     if status.success() || ignore_error {
-        anyhow::Ok(())
+        anyhow::Ok(status.success())
     } else {
-        return_process_error(error_msg, status, signal)
+        return_process_error(error_msg, status, signal).map(|_| false)
     }
 }
 

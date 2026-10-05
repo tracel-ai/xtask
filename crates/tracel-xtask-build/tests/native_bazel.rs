@@ -57,7 +57,12 @@ fn native_rust_actions_roundtrip() {
             "--nocapture",
         ])
         .env("XTASK_NATIVE_FIXTURE", &root)
-        .env("XTASK_CACHE_HOME", temp.path().join("cache"))
+        .env(
+            "XTASK_CACHE_HOME",
+            std::env::var_os("XTASK_FIXTURE_CACHE_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| temp.path().join("cache")),
+        )
         .output()
         .unwrap();
     assert!(
@@ -179,8 +184,10 @@ fn exercise(root: &Path) {
 struct Shutdown<'a>(&'a Engine);
 impl Drop for Shutdown<'_> {
     fn drop(&mut self) {
-        if let Ok(clean) = BuildRequest::from_cargo_args(&["clean"], self.0.workspace(), None) {
-            let _ = self.0.execute(&clean);
+        if let Ok(config) =
+            tracel_xtask_build::config::Config::load(self.0.workspace(), self.0.workspace())
+        {
+            let _ = tracel_xtask_build::cache::purge_workspace(&config, self.0.workspace());
         }
     }
 }
@@ -189,15 +196,13 @@ fn assert_compiler_features(engine: &Engine, root: &Path) {
     let config = tracel_xtask_build::config::Config::load(root, root).unwrap();
     let bazel = tracel_xtask_build::runtime::ensure_bazel(&config, engine.paths()).unwrap();
     let query = Command::new(bazel)
-        .arg("--ignore_all_rc_files")
-        .arg(format!(
-            "--output_user_root={}",
-            engine.paths().root.join("server").display()
-        ))
-        .arg(format!(
-            "--output_base={}",
-            engine.paths().output_user_root.display()
-        ))
+        .args(
+            tracel_xtask_build::runtime::startup_args(
+                engine.paths(),
+                &engine.paths().output_user_root,
+            )
+            .unwrap(),
+        )
         .args([
             "aquery",
             "mnemonic(\"Rustc\",deps(\"//packages/app-0.1.0:bin_app\"))",

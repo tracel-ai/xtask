@@ -17,16 +17,40 @@ pub const DEFAULT_CACHE_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub build: BuildConfig,
     pub bazel: BazelConfig,
 }
 
+/// Backend preference; explicit flags and environment overrides take priority.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BuildConfig {
+    pub backend: Option<crate::selection::BackendMode>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BazelConfig {
     /// Optional preinstalled executable. It must match the managed version.
     pub executable: Option<PathBuf>,
+    /// Enable native Rust library metadata pipelining; enabled by default.
+    pub pipelined_compilation: bool,
     pub cache: CacheConfig,
+    /// Reuse reproducible fetched repository trees across workspaces; enabled by default.
+    pub repository_contents_cache: bool,
     pub packages: BTreeMap<String, PackageConfig>,
+}
+
+impl Default for BazelConfig {
+    fn default() -> Self {
+        Self {
+            executable: None,
+            pipelined_compilation: true,
+            cache: CacheConfig::default(),
+            repository_contents_cache: true,
+            packages: BTreeMap::new(),
+        }
+    }
 }
 
 /// Additional declared inputs needed by packages with build scripts or native code.
@@ -130,7 +154,7 @@ impl Config {
         // must not leak through errors even when it is in an unsupported field.
         let config: Self = value.try_into().map_err(|_| {
             anyhow::anyhow!(
-                "invalid xtask.toml Bazel configuration; check field names and value types"
+                "invalid xtask.toml build/cache configuration; check field names and value types"
             )
         })?;
         config.validate()?;
@@ -175,7 +199,7 @@ impl Config {
 
     /// Native Bazel disk-cache flags remain active even with a remote cache.
     pub fn local_bazel_args(&self, paths: &CachePaths) -> Vec<OsString> {
-        vec![
+        let mut args = vec![
             path_arg("--disk_cache=", &paths.artifact_cache),
             format!(
                 "--experimental_disk_cache_gc_max_size={}",
@@ -184,7 +208,11 @@ impl Config {
             .into(),
             "--remote_verify_downloads=true".into(),
             "--guard_against_concurrent_changes=full".into(),
-        ]
+        ];
+        if let Some(directory) = &paths.repository_contents_cache {
+            args.push(path_arg("--repo_contents_cache=", directory));
+        }
+        args
     }
 
     /// Cache settings have no unrestricted flag escape hatch: credentials and
@@ -413,6 +441,101 @@ mod tests {
     }
 
     #[test]
+    fn pipelining_is_typed_and_workspace_overrides_repository_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("sub");
+        fs::create_dir(&workspace).unwrap();
+        let unspecified = Config::load(root.path(), &workspace).unwrap();
+        assert!(Config::default().bazel.pipelined_compilation);
+        assert!(unspecified.bazel.pipelined_compilation);
+        fs::write(
+            root.path().join("xtask.toml"),
+            "[bazel]\npipelined_compilation=false\n",
+        )
+        .unwrap();
+        let inherited = Config::load(root.path(), &workspace).unwrap();
+        assert!(!inherited.bazel.pipelined_compilation);
+        fs::write(
+            workspace.join("xtask.toml"),
+            "[bazel]\npipelined_compilation=true\n",
+        )
+        .unwrap();
+        assert!(
+            Config::load(root.path(), &workspace)
+                .unwrap()
+                .bazel
+                .pipelined_compilation
+        );
+        fs::write(
+            workspace.join("xtask.toml"),
+            "[bazel]\npipelined_compilation=false\n",
+        )
+        .unwrap();
+        let overridden = Config::load(root.path(), &workspace).unwrap();
+        assert!(!overridden.bazel.pipelined_compilation);
+        fs::write(
+            workspace.join("xtask.toml"),
+            "[bazel]\npipelined_compilation='PASTED_SECRET'\n",
+        )
+        .unwrap();
+        let error = Config::load(root.path(), &workspace).unwrap_err();
+        assert!(!format!("{error:#}").contains("PASTED_SECRET"));
+    }
+
+    #[test]
+    fn repository_contents_cache_is_typed_inherited_and_explicitly_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("sub");
+        fs::create_dir(&workspace).unwrap();
+        let defaults = Config::load(root.path(), &workspace).unwrap();
+        assert!(Config::default().bazel.repository_contents_cache);
+        assert!(defaults.bazel.repository_contents_cache);
+        fs::write(
+            root.path().join("xtask.toml"),
+            "[bazel]\nrepository_contents_cache=true\n",
+        )
+        .unwrap();
+        assert!(
+            Config::load(root.path(), &workspace)
+                .unwrap()
+                .bazel
+                .repository_contents_cache
+        );
+        fs::write(
+            workspace.join("xtask.toml"),
+            "[bazel]\nrepository_contents_cache=false\n",
+        )
+        .unwrap();
+        let overridden = Config::load(root.path(), &workspace).unwrap();
+        assert!(!overridden.bazel.repository_contents_cache);
+        fs::write(
+            workspace.join("xtask.toml"),
+            "[bazel]\nrepository_contents_cache='not-a-boolean'\n",
+        )
+        .unwrap();
+        assert!(Config::load(root.path(), &workspace).is_err());
+    }
+
+    #[test]
+    fn enabled_repository_cache_flag_is_present_in_local_and_remote_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.bazel.repository_contents_cache = true;
+        let paths = CachePaths::under(root.path(), &config, root.path()).unwrap();
+        let flag = path_arg(
+            "--repo_contents_cache=",
+            paths.repository_contents_cache.as_ref().unwrap(),
+        );
+        assert!(config.local_bazel_args(&paths).contains(&flag));
+        config.bazel.cache.mode = CacheMode::Remote;
+        config.bazel.cache.remote = Some(RemoteConfig {
+            url: "https://cache.example.com".into(),
+            ..Default::default()
+        });
+        assert!(config.bazel_args(&paths).unwrap().contains(&flag));
+    }
+
+    #[test]
     fn workspace_remote_replaces_credentials_and_paths_resolve_at_declaration() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("sub");
@@ -467,6 +590,7 @@ mod tests {
     #[test]
     fn unauthenticated_remote_writes_are_rejected() {
         let config = Config {
+            build: BuildConfig::default(),
             bazel: BazelConfig {
                 cache: CacheConfig {
                     mode: CacheMode::Remote,
@@ -487,6 +611,7 @@ mod tests {
     fn remote_read_only_keeps_disk_cache_writable_and_helper_scoped() {
         let root = tempfile::tempdir().unwrap();
         let config = Config {
+            build: BuildConfig::default(),
             bazel: BazelConfig {
                 cache: CacheConfig {
                     mode: CacheMode::Remote,

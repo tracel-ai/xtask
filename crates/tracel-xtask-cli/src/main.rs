@@ -11,13 +11,19 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
-    io::Write as _,
+    io::{BufRead as _, BufReader, Write as _},
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, Stdio},
+    time::Instant,
 };
 
 use toml_edit::DocumentMut;
-use tracel_xtask_build::{BuildRequest, Engine, discover_bazel_feature};
+use tracel_xtask_build::{
+    BuildRequest, Engine,
+    config::Config,
+    discover_bazel_feature,
+    selection::{Backend, BackendMode, SelectionContext, SelectionScope, resolve_mode, select},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolchainOverride {
@@ -321,6 +327,13 @@ enum RepoExecutionOutcome {
 
 fn main() -> ExitCode {
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
+    let backend = match args::take_backend_mode(&mut args) {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+    };
     let toolchain = take_toolchain_override(&mut args);
 
     if args.first().is_some_and(|arg| arg == "+cache") {
@@ -387,7 +400,7 @@ fn main() -> ExitCode {
     }
 
     if is_clean_invocation(&args) {
-        return match clean_xtask_caches(&git_root, toolchain) {
+        return match clean_xtask_caches(&git_root, toolchain, backend) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("{err}");
@@ -405,7 +418,7 @@ fn main() -> ExitCode {
             }
         }
     } else if is_transparent_help_invocation(&args) {
-        match show_all_help(&git_root, &mut args, toolchain) {
+        match show_all_help(&git_root, &mut args, toolchain, backend) {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("{err}");
@@ -413,7 +426,7 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        match run(&git_root, &mut args, toolchain) {
+        match run(&git_root, &mut args, toolchain, backend) {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("{err}");
@@ -427,6 +440,7 @@ fn run(
     git_root: &Path,
     args: &mut Vec<OsString>,
     toolchain: Option<ToolchainOverride>,
+    backend: Option<BackendMode>,
 ) -> Result<ExitCode, String> {
     let selectors = args::take_subrepo_selectors(args);
     let cwd = env::current_dir().map_err(|e| format!("failed to read current directory: {e}"))?;
@@ -434,10 +448,10 @@ fn run(
     if !selectors.is_empty() {
         let subrepos = select_subrepo_workspaces(git_root, &selectors, toolchain)?;
         if subrepos.len() == 1 {
-            return exec_cargo_xtask(git_root, &subrepos[0], args).map(ExitCode::from);
+            return exec_cargo_xtask(git_root, &subrepos[0], args, backend).map(ExitCode::from);
         }
 
-        return exec_cargo_xtask_all(git_root, args, &subrepos);
+        return exec_cargo_xtask_all(git_root, args, &subrepos, backend);
     }
 
     // No selector provided
@@ -454,12 +468,12 @@ fn run(
             xtask,
             toolchain,
         };
-        exec_cargo_xtask(git_root, &ws, args).map(ExitCode::from)
+        exec_cargo_xtask(git_root, &ws, args, backend).map(ExitCode::from)
     } else {
         // Monorepo:
         if let Some(ws) = find_subrepo_workspace_root(&cwd, git_root, toolchain)? {
             // inside a subrepo workspace at any depth then we execute in that subrepo.
-            exec_cargo_xtask(git_root, &ws, args).map(ExitCode::from)
+            exec_cargo_xtask(git_root, &ws, args, backend).map(ExitCode::from)
         } else {
             // At monorepo root we dispatch to all subrepos after confirmation
             let subrepos = list_subrepo_workspaces(git_root, toolchain)?;
@@ -472,7 +486,7 @@ fn run(
             if !confirm_dispatch_all()? {
                 return Ok(ExitCode::SUCCESS);
             }
-            exec_cargo_xtask_all(git_root, args, &subrepos)
+            exec_cargo_xtask_all(git_root, args, &subrepos, backend)
         }
     }
 }
@@ -662,7 +676,11 @@ fn clean_legacy_dev_target(workspace: &Workspace, target_dir: &Path) -> Result<(
     Ok(())
 }
 
-fn clean_xtask_caches(git_root: &Path, toolchain: Option<ToolchainOverride>) -> Result<(), String> {
+fn clean_xtask_caches(
+    git_root: &Path,
+    toolchain: Option<ToolchainOverride>,
+    backend: Option<BackendMode>,
+) -> Result<(), String> {
     let workspaces = if let Some(xtask) = is_workspace(git_root)? {
         vec![Workspace {
             git_root: git_root.to_path_buf(),
@@ -685,13 +703,13 @@ fn clean_xtask_caches(git_root: &Path, toolchain: Option<ToolchainOverride>) -> 
 
     for workspace in &workspaces {
         let target_dir = xtask_target_dir(workspace)?;
-        if workspace_uses_bazel(workspace)? {
-            let build_workspace = bazel_workspace_path(workspace);
-            let config = tracel_xtask_build::config::Config::load(git_root, build_workspace)
-                .map_err(|error| format!("cannot load Bazel configuration: {error:#}"))?;
-            tracel_xtask_build::cache::clean_workspace(&config, build_workspace)
+        let (mode, config) = workspace_backend(workspace, backend)?;
+        // Cleaning is explicit maintenance; never predict which outputs to remove.
+        if matches!(mode, BackendMode::Bazel | BackendMode::Auto) {
+            tracel_xtask_build::cache::clean_workspace(&config, bazel_workspace_path(workspace))
                 .map_err(|error| format!("cannot clean Bazel build outputs: {error:#}"))?;
-        } else {
+        }
+        if matches!(mode, BackendMode::Cargo | BackendMode::Auto) {
             clean_xtask_target(workspace, &target_dir)?;
         }
     }
@@ -1191,6 +1209,7 @@ fn show_all_help(
     git_root: &Path,
     args: &mut Vec<OsString>,
     toolchain: Option<ToolchainOverride>,
+    backend: Option<BackendMode>,
 ) -> Result<ExitCode, String> {
     let selectors = args::take_subrepo_selectors(args);
     let cwd = env::current_dir().map_err(|e| format!("failed to read current directory: {e}"))?;
@@ -1198,9 +1217,9 @@ fn show_all_help(
     if !selectors.is_empty() {
         let subrepos = select_subrepo_workspaces(git_root, &selectors, toolchain)?;
         if subrepos.len() == 1 {
-            run_help_one(&subrepos[0]).map(ExitCode::from)
+            run_help_one(&subrepos[0], backend).map(ExitCode::from)
         } else {
-            run_help_all(&subrepos)
+            run_help_all(&subrepos, backend)
         }
     } else {
         // No selector, behavior depends on standard repo vs monorepo.
@@ -1215,12 +1234,12 @@ fn show_all_help(
                 xtask,
                 toolchain,
             };
-            run_help_one(&ws).map(ExitCode::from)
+            run_help_one(&ws, backend).map(ExitCode::from)
         } else {
             // Monorepo:
             if let Some(ws) = find_subrepo_workspace_root(&cwd, git_root, toolchain)? {
                 // if inside a subrepo workspace (any depth), show help for that subrepo.
-                run_help_one(&ws).map(ExitCode::from)
+                run_help_one(&ws, backend).map(ExitCode::from)
             } else {
                 // At monorepo root we show help for all after confirmation
                 let subrepos = list_subrepo_workspaces(git_root, toolchain)?;
@@ -1235,17 +1254,17 @@ fn show_all_help(
                     return Ok(ExitCode::SUCCESS);
                 }
 
-                run_help_all(&subrepos)
+                run_help_all(&subrepos, backend)
             }
         }
     }
 }
 
-fn run_help_all(subrepos: &[Workspace]) -> Result<ExitCode, String> {
+fn run_help_all(subrepos: &[Workspace], backend: Option<BackendMode>) -> Result<ExitCode, String> {
     let mut first_failure: Option<u8> = None;
 
     for ws in subrepos {
-        let code = run_help_one(ws)?;
+        let code = run_help_one(ws, backend)?;
         if code != 0 && first_failure.is_none() {
             first_failure = Some(code);
         }
@@ -1287,11 +1306,21 @@ fn xtask_run_command(ws: &Workspace, target_dir: &Path) -> Command {
     cmd
 }
 
-/// Select the backend before compiling the repository's xtask binary.
-/// A configuration file alone never enables Bazel.
-fn workspace_uses_bazel(ws: &Workspace) -> Result<bool, String> {
-    if env::var("XTASK_BUILD_BACKEND").as_deref() == Ok("cargo") {
-        return Ok(false);
+/// Resolve the requested mode before compiling the repository's xtask binary.
+/// Feature-off repositories keep their existing behavior and do not read config.
+fn workspace_backend(
+    ws: &Workspace,
+    explicit: Option<BackendMode>,
+) -> Result<(BackendMode, Config), String> {
+    let environment = env::var("XTASK_BUILD_BACKEND").ok();
+    if explicit == Some(BackendMode::Cargo)
+        || (explicit.is_none() && environment.as_deref() == Some("cargo"))
+    {
+        // A broken Bazel configuration must never prevent the Cargo escape hatch.
+        return Ok((
+            BackendMode::Cargo,
+            Config::load(&ws.git_root, &ws.path).unwrap_or_default(),
+        ));
     }
     let manifest = match &ws.xtask {
         XtaskInvocation::ManifestPath { manifest_path, .. } => manifest_path.clone(),
@@ -1305,30 +1334,69 @@ fn workspace_uses_bazel(ws: &Workspace) -> Result<bool, String> {
         }),
     )
     .map_err(|error| format!("failed to detect xtask's Bazel feature: {error:#}"))?;
-    bootstrap_uses_bazel(enabled, |name| env::var(name).ok())
+    if !enabled {
+        let mode = bootstrap_mode(false, explicit, None, |name| env::var(name).ok())?;
+        return Ok((mode, Config::default()));
+    }
+    let config = Config::load(&ws.git_root, &ws.path)
+        .map_err(|error| format!("cannot load xtask configuration: {error:#}"))?;
+    let mode = bootstrap_mode(enabled, explicit, config.build.backend, |name| {
+        env::var(name).ok()
+    })?;
+    Ok((mode, config))
 }
 
-fn bootstrap_uses_bazel(
+fn bootstrap_mode(
     enabled: bool,
+    explicit: Option<BackendMode>,
+    configured: Option<BackendMode>,
     environment: impl Fn(&str) -> Option<String>,
-) -> Result<bool, String> {
+) -> Result<BackendMode, String> {
     if !enabled {
-        return Ok(false);
+        return match explicit {
+            Some(BackendMode::Bazel | BackendMode::Auto) => Err(
+                "--bazel and --auto require the repository xtask's `bazel` Cargo feature".into(),
+            ),
+            _ => Ok(BackendMode::Cargo),
+        };
     }
-    match environment("XTASK_BUILD_BACKEND").as_deref() {
-        Some("cargo") => return Ok(false),
-        None | Some("bazel") => {}
-        Some(value) => {
-            return Err(format!(
-                "Unknown XTASK_BUILD_BACKEND '{value}'; expected 'cargo' or 'bazel'"
-            ));
-        }
-    }
+    let override_value = environment("XTASK_BUILD_BACKEND");
+    let mode = resolve_mode(
+        explicit,
+        override_value.as_deref(),
+        configured,
+        BackendMode::Bazel,
+    )
+    .map_err(|error| error.to_string())?;
     let instrumented = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"]
         .into_iter()
         .filter_map(&environment)
-        .any(|flags| flags.contains("instrument-coverage") || flags.contains("sanitizer"));
-    Ok(!instrumented && environment("LLVM_PROFILE_FILE").is_none())
+        .any(|flags| flags.contains("instrument-coverage") || flags.contains("sanitizer"))
+        || environment("LLVM_PROFILE_FILE").is_some();
+    if instrumented {
+        if mode == BackendMode::Bazel
+            && (explicit.is_some() || override_value.is_some() || configured.is_some())
+        {
+            return Err("Bazel bootstrap does not support coverage or sanitizer instrumentation; select --cargo or --auto".into());
+        }
+        return Ok(BackendMode::Cargo);
+    }
+    Ok(mode)
+}
+
+fn apply_backend_env(command: &mut Command, explicit: Option<BackendMode>) {
+    if let Some(mode) = explicit {
+        command.env("XTASK_BUILD_BACKEND", mode_name(mode));
+        command.env("XTASK_BUILD_BACKEND_CLI", mode_name(mode));
+    }
+}
+
+fn mode_name(mode: BackendMode) -> &'static str {
+    match mode {
+        BackendMode::Cargo => "cargo",
+        BackendMode::Bazel => "bazel",
+        BackendMode::Auto => "auto",
+    }
 }
 
 fn find_package_manifest(workspace: &Path, package: &str) -> Result<PathBuf, String> {
@@ -1374,8 +1442,16 @@ fn find_package_manifest(workspace: &Path, package: &str) -> Result<PathBuf, Str
     ))
 }
 
-fn prepared_xtask_command(ws: &Workspace, target_dir: &Path) -> Result<(Command, bool), String> {
-    if !workspace_uses_bazel(ws)? {
+/// The boolean is true for direct binary execution, false for `cargo run`.
+fn prepared_xtask_command(
+    ws: &Workspace,
+    target_dir: &Path,
+    explicit: Option<BackendMode>,
+) -> Result<(Command, bool), String> {
+    let (mode, config) = workspace_backend(ws, explicit)?;
+    // Keep the ordinary Cargo-only wrapper invocation unchanged. Explicit modes
+    // compile separately so bootstrap timing never includes the requested task.
+    if mode == BackendMode::Cargo && explicit.is_none() && config.build.backend.is_none() {
         clean_legacy_dev_target(ws, target_dir)?;
         return Ok((xtask_run_command(ws, target_dir), false));
     }
@@ -1396,30 +1472,156 @@ fn prepared_xtask_command(ws: &Workspace, target_dir: &Path) -> Result<(Command,
         manifest_arg = manifest_path.to_string_lossy().into_owned();
         cargo_args.extend(["--manifest-path", &manifest_arg]);
     }
-    let toolchain_env = ws
-        .toolchain
-        .map(|_| std::collections::HashMap::from([("RUSTUP_TOOLCHAIN", "nightly")]));
-    let request = BuildRequest::from_cargo_args(&cargo_args, &ws.path, toolchain_env)
-        .map_err(|error| format!("cannot prepare Bazel xtask build: {error:#}"))?;
-    let engine =
-        Engine::new_with_config_workspace(bazel_workspace_path(ws), &ws.git_root, &ws.path)
-            .map_err(|error| format!("cannot initialize Bazel: {error:#}"))?
-            .for_bootstrap();
-    let binary = engine
-        .build_binary(&request, package, &ws.xtask_bin)
-        .map_err(|error| format!("Bazel xtask build failed: {error:#}"))?;
-    eprintln!(
-        "📦 Bazel artifact cache: {}",
-        engine.paths().artifact_cache.display()
-    );
-    eprintln!("📦 Persistent xtask binary: {}", binary.display());
+    let target_arg = target_dir.to_string_lossy();
+    let mut request_env =
+        std::collections::HashMap::from([("CARGO_TARGET_DIR", target_arg.as_ref())]);
+    if ws.toolchain.is_some() {
+        request_env.insert("RUSTUP_TOOLCHAIN", "nightly");
+    }
+    let request = BuildRequest::from_cargo_args(&cargo_args, &ws.path, Some(request_env))
+        .map_err(|error| format!("cannot prepare xtask build: {error:#}"))?;
+    let started = Instant::now();
+    let decision = select(SelectionContext {
+        mode,
+        scope: SelectionScope::Bootstrap,
+        request: &request,
+        repository_root: &ws.git_root,
+        workspace: bazel_workspace_path(ws),
+        config: &config,
+    });
+    if env::var_os("XTASK_BACKEND_VERBOSE").is_some() {
+        eprintln!(
+            "🔧 xtask bootstrap: {} ({}; selection {:.3} ms)",
+            match decision.backend {
+                Backend::Cargo => "cargo",
+                Backend::Bazel => "bazel",
+            },
+            decision.reason,
+            decision.elapsed.as_secs_f64() * 1000.0,
+        );
+    }
+    let binary = match decision.backend {
+        Backend::Cargo => {
+            clean_legacy_dev_target(ws, target_dir)?;
+            cargo_xtask_binary(ws, target_dir)?;
+            decision.record_success(started.elapsed());
+            // Cargo sets target runners and dynamic-library search paths when
+            // executing a binary. Preserve that behavior after the measured
+            // build; full command latency includes this additional warm run.
+            let mut command = xtask_run_command(ws, target_dir);
+            apply_backend_env(&mut command, explicit);
+            return Ok((command, false));
+        }
+        Backend::Bazel => {
+            let engine =
+                Engine::new_with_config_workspace(bazel_workspace_path(ws), &ws.git_root, &ws.path)
+                    .map_err(|error| format!("cannot initialize Bazel: {error:#}"))?
+                    .for_bootstrap();
+            // The target directory above identifies Cargo's bootstrap state for
+            // selection. It was synthesized by this wrapper and is not a native
+            // compiler input; keep it out of Bazel's graph and action identities.
+            let mut native_request = request.clone();
+            native_request.env.remove("CARGO_TARGET_DIR");
+            let binary = engine
+                .build_binary(&native_request, package, &ws.xtask_bin)
+                .map_err(|error| format!("Bazel xtask build failed: {error:#}"))?;
+            eprintln!(
+                "📦 Bazel artifact cache: {}",
+                engine.paths().artifact_cache.display()
+            );
+            eprintln!("📦 Persistent xtask binary: {}", binary.display());
+            binary
+        }
+    };
+    decision.record_success(started.elapsed());
     let mut command = Command::new(binary);
     command.current_dir(&ws.path).env("XTASK_CLI", "1");
     apply_toolchain_env(&mut command, ws.toolchain);
+    // Forward the requested mode, not the bootstrap decision. In auto mode the
+    // task can make an independent decision using its own request and history.
+    apply_backend_env(&mut command, explicit);
     if ws.dir_name != "root" {
         command.env("XTASK_MONOREPO", "1");
     }
     Ok((command, true))
+}
+
+fn cargo_xtask_binary(ws: &Workspace, target_dir: &Path) -> Result<PathBuf, String> {
+    let run_command = xtask_run_command(ws, target_dir);
+    let mut command = Command::new(run_command.get_program());
+    let mut arguments = run_command
+        .get_args()
+        .map(OsStr::to_owned)
+        .collect::<Vec<_>>();
+    let operation = usize::from(ws.toolchain.is_some());
+    arguments[operation] = OsString::from("build");
+    command
+        .args(arguments)
+        .arg("--message-format=json-render-diagnostics")
+        .current_dir(&ws.path)
+        .stdout(Stdio::piped());
+    for (key, value) in run_command.get_envs() {
+        if let Some(value) = value {
+            command.env(key, value);
+        }
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot compile xtask with Cargo: {error}"))?;
+    let stdout = child.stdout.take().expect("Cargo stdout was piped");
+    let mut binary = None;
+    let mut read_error = None;
+    for line in BufReader::new(stdout).lines() {
+        match line {
+            Ok(line) => match serde_json::from_str::<serde_json::Value>(&line) {
+                Ok(message) => {
+                    if let Some(executable) = cargo_binary_artifact(&message, &ws.xtask_bin) {
+                        binary = Some(executable);
+                    }
+                    if let Some(rendered) = message
+                        .get("message")
+                        .and_then(|value| value.get("rendered"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        eprint!("{rendered}");
+                    }
+                }
+                Err(_) => eprintln!("{line}"),
+            },
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+        }
+    }
+    if read_error.is_some() {
+        let _ = child.kill();
+    }
+    let status = child
+        .wait()
+        .map_err(|error| format!("cannot wait for Cargo: {error}"))?;
+    if let Some(error) = read_error {
+        return Err(format!("cannot read Cargo output: {error}"));
+    }
+    if !status.success() {
+        return Err(format!("Cargo xtask build failed: {status}"));
+    }
+    binary.ok_or_else(|| format!("Cargo did not report the executable for {}", ws.xtask_bin))
+}
+
+fn cargo_binary_artifact(message: &serde_json::Value, name: &str) -> Option<PathBuf> {
+    if message.get("reason")?.as_str()? != "compiler-artifact"
+        || message.get("target")?.get("name")?.as_str()? != name
+        || !message
+            .get("target")?
+            .get("kind")?
+            .as_array()?
+            .iter()
+            .any(|kind| kind.as_str() == Some("bin"))
+    {
+        return None;
+    }
+    message.get("executable")?.as_str().map(PathBuf::from)
 }
 
 fn bazel_workspace_path(ws: &Workspace) -> &Path {
@@ -1434,14 +1636,15 @@ fn bazel_workspace_path(ws: &Workspace) -> &Path {
 fn run_cache_command(args: &[OsString]) -> Result<(), String> {
     use tracel_xtask_build::cache::{CacheOperation, manage_cache};
     let [operation] = args else {
-        return Err("usage: xtask +cache <status|doctor|prune|clear>".into());
+        return Err("usage: xtask +cache <status|doctor|prune|clear|purge>".into());
     };
     let operation = match operation.to_str() {
         Some("status") => CacheOperation::Status,
         Some("doctor") => CacheOperation::Doctor,
         Some("prune") => CacheOperation::Prune,
         Some("clear") => CacheOperation::Clear,
-        _ => return Err("usage: xtask +cache <status|doctor|prune|clear>".into()),
+        Some("purge") => CacheOperation::Purge,
+        _ => return Err("usage: xtask +cache <status|doctor|prune|clear|purge>".into()),
     };
     let cwd = env::current_dir().map_err(|error| error.to_string())?;
     let root = git_repo_root().unwrap_or_else(|_| cwd.clone());
@@ -1454,7 +1657,7 @@ fn run_cache_command(args: &[OsString]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_help_one(ws: &Workspace) -> Result<u8, String> {
+fn run_help_one(ws: &Workspace, backend: Option<BackendMode>) -> Result<u8, String> {
     let is_subrepo = ws.dir_name != "root";
     let target_dir = xtask_target_dir(ws)?;
 
@@ -1463,8 +1666,8 @@ fn run_help_one(ws: &Workspace) -> Result<u8, String> {
     }
 
     eprintln!("🔧 Preparing xtask:{}...", ws.dir_name);
-    let (mut cmd, bazel) = prepared_xtask_command(ws, &target_dir)?;
-    if !bazel {
+    let (mut cmd, direct) = prepared_xtask_command(ws, &target_dir, backend)?;
+    if !direct {
         eprintln!("📦 Persistent cache: {}", target_dir.display());
         cmd.arg("--");
     }
@@ -1484,11 +1687,12 @@ fn exec_cargo_xtask_all(
     git_root: &Path,
     args: &[OsString],
     subrepos: &[Workspace],
+    backend: Option<BackendMode>,
 ) -> Result<ExitCode, String> {
     let mut summary = DispatchSummary::new();
 
     for ws in subrepos {
-        match exec_cargo_xtask(git_root, ws, args) {
+        match exec_cargo_xtask(git_root, ws, args, backend) {
             Ok(0) => {
                 summary.push(SubrepoExecutionResult::success(ws.dir_name.clone()));
             }
@@ -1506,7 +1710,12 @@ fn exec_cargo_xtask_all(
     Ok(summary.final_exit_code())
 }
 
-fn exec_cargo_xtask(git_root: &Path, ws: &Workspace, args: &[OsString]) -> Result<u8, String> {
+fn exec_cargo_xtask(
+    git_root: &Path,
+    ws: &Workspace,
+    args: &[OsString],
+    backend: Option<BackendMode>,
+) -> Result<u8, String> {
     let is_subrepo = ws.dir_name != "root";
 
     let target_dir = xtask_target_dir(ws)?;
@@ -1518,8 +1727,8 @@ fn exec_cargo_xtask(git_root: &Path, ws: &Workspace, args: &[OsString]) -> Resul
     sync_workspace_dependencies(git_root, std::slice::from_ref(ws))?;
 
     eprintln!("🔧 Preparing xtask:{}...", ws.dir_name);
-    let (mut cmd, bazel) = prepared_xtask_command(ws, &target_dir)?;
-    if !bazel {
+    let (mut cmd, direct) = prepared_xtask_command(ws, &target_dir, backend)?;
+    if !direct {
         eprintln!("📦 Persistent cache: {}", target_dir.display());
         cmd.arg("--");
     }
@@ -1598,9 +1807,11 @@ fn show_xtask_cli_help(
 
     println!("USAGE");
     println!("-----");
-    println!("  {cli_name} [+nightly|+n] [:<subrepo> ...|:all] [<xtask args...>]");
-    println!("  {cli_name} [+nightly|+n] +clean");
-    println!("  {cli_name} +cache <status|doctor|prune|clear>");
+    println!(
+        "  {cli_name} [+nightly|+n] [--cargo|--bazel|--auto] [:<subrepo> ...|:all] [<xtask args...>]"
+    );
+    println!("  {cli_name} [+nightly|+n] [--cargo|--bazel|--auto] +clean");
+    println!("  {cli_name} +cache <status|doctor|prune|clear|purge>");
     println!("  {cli_name} +skill");
     println!("  {cli_name} +sync");
     println!("  {cli_name} +update");
@@ -1617,15 +1828,31 @@ fn show_xtask_cli_help(
     println!("                otherwise prompts then run the command in all the subrepos.");
     println!();
 
+    println!("BUILD MODES");
+    println!("-----------");
+    println!("  --cargo  Compile the xtask and supported tasks with Cargo.");
+    println!("  --bazel  Force Bazel; requires the repository xtask's bazel Cargo feature.");
+    println!("  --auto   Choose separately for xtask compilation and each build request.");
+    println!("           Requires the bazel Cargo feature; unfamiliar requests favor Cargo.");
+    println!("  Modes are mutually exclusive and may appear anywhere before `--`.");
+    println!("  Precedence: flag, XTASK_BUILD_BACKEND, [build].backend in xtask.toml, default.");
+    println!("  Without an override, existing Cargo/Bazel feature behavior is preserved.");
+    println!("  XTASK_BACKEND_VERBOSE=1 explains backend selection.");
+    println!();
+
     println!("SPECIAL COMMANDS");
     println!("----------------");
-    println!("  - `+nightly`  Runs the underlying xtask with `cargo +nightly run ...`.");
+    println!("  - `+nightly`  Selects nightly for compiling xtask and running its task.");
     println!("  - `+n`        Short alias for `+nightly`.");
-    println!("  - `+clean`    Runs `cargo clean` for the default persistent xtask cache.");
-    println!("                In a monorepo, cleans every discovered subrepo cache.");
+    println!("  - `+clean`    Cleans outputs for the selected backend.");
+    println!("                In a monorepo, applies to every discovered subrepo.");
     println!("                Use `+n +clean` to clean the nightly cache instead.");
     println!(
-        "                With the bazel feature, removes Bazel outputs and keeps the shared cache."
+        "                Cargo mode cleans the persistent xtask target; Bazel mode cleans native"
+    );
+    println!("                workspace outputs. Both preserve the shared Bazel artifact cache.");
+    println!(
+        "                `--auto +clean` removes both backends' outputs, keeping shared artifacts."
     );
     println!("  - `+cache`    Inspects or manages the shared Bazel artifact cache.");
     println!(
@@ -1649,7 +1876,7 @@ fn show_xtask_cli_help(
 
     println!("PERSISTENT XTASK CACHE");
     println!("----------------------");
-    println!("  Repository-local xtasks always compile into an external Cargo target.");
+    println!("  Cargo xtasks compile into an external Cargo target; Bazel keeps separate outputs.");
     println!("  Cargo's release profile keeps each persistent build compact.");
     println!("  Layout:");
     println!("    ~/.cache/xtask/targets/v1/<clone-parent>/<repository>/");

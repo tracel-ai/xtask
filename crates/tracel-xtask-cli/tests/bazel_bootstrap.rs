@@ -8,7 +8,10 @@ use std::{
     process::{Command, Output},
 };
 
-use tracel_xtask_build::{BuildRequest, Engine, cache::CachePaths, config::Config};
+use tracel_xtask_build::{
+    cache::{CachePaths, purge_workspace},
+    config::Config,
+};
 
 fn library_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -81,6 +84,22 @@ fn contains_binary(directory: &Path, name: &str) -> bool {
     })
 }
 
+fn server_pid_files(paths: &CachePaths) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut result = Vec::new();
+    for base in [
+        &paths.output_user_root,
+        &paths.output_user_root.join("bootstrap"),
+    ] {
+        for name in ["server.pid", "server.pid.txt"] {
+            let path = base.join("server").join(name);
+            if let Ok(contents) = fs::read(&path) {
+                result.push((path, contents));
+            }
+        }
+    }
+    result
+}
+
 #[test]
 #[ignore = "requires native Bazel runtime/toolchains and public-library registry dependencies"]
 fn installed_cli_bazel_bootstrap_preserves_cargo_override_and_cleaning() {
@@ -88,9 +107,8 @@ fn installed_cli_bazel_bootstrap_preserves_cargo_override_and_cleaning() {
     // global test-process state. It runs before tempfile removes the checkout.
     if let Some(workspace) = std::env::var_os("XTASK_BOOTSTRAP_CLEANUP") {
         let root = PathBuf::from(workspace);
-        let engine = Engine::new(&root, &root).unwrap();
-        let request = BuildRequest::from_cargo_args(&["clean"], &root, None).unwrap();
-        assert!(engine.execute(&request).unwrap().success());
+        let config = Config::load(&root, &root).unwrap();
+        purge_workspace(&config, &root).unwrap();
         return;
     }
     let fixture = tempfile::tempdir().unwrap();
@@ -214,9 +232,47 @@ fn installed_cli_bazel_bootstrap_preserves_cargo_override_and_cleaning() {
     let sentinel = cache_home.join("targets/legacy-target-proof");
     fs::write(&sentinel, "preserve Cargo target state").unwrap();
     assert!(paths.artifact_cache.join(".xtask-cache-v1").is_file());
+    let servers_before = server_pid_files(&paths);
+    assert!(
+        servers_before.len() >= 2,
+        "both native build servers must be running before normal clean"
+    );
     let clean = cli(&workspace, &cache_home, &["+clean"], false);
     require_success(&clean, "native output cleaning");
-    assert!(!paths.workspace_root.exists() && !paths.binaries.exists());
+    assert!(paths.workspace_root.is_dir() && !paths.binaries.exists());
+    for graph in [
+        paths.workspace_root.join("workspace"),
+        paths.workspace_root.join("bootstrap/workspace"),
+    ] {
+        assert!(
+            graph.join("MODULE.bazel").is_file(),
+            "normal clean must preserve generated graphs"
+        );
+    }
+    for resolution in [
+        paths.workspace_root.join("requests"),
+        paths.workspace_root.join("bootstrap/requests"),
+    ] {
+        assert!(
+            resolution.is_dir(),
+            "normal clean must preserve dependency resolution state"
+        );
+    }
+    assert_eq!(
+        server_pid_files(&paths),
+        servers_before,
+        "normal clean must keep both Bazel servers alive"
+    );
+    assert!(!contains_binary(
+        &paths.output_user_root.join("execroot/_main/bazel-out"),
+        "bin_app"
+    ));
+    assert!(!contains_binary(
+        &paths
+            .output_user_root
+            .join("bootstrap/execroot/_main/bazel-out"),
+        "bin_xtask"
+    ));
     assert_eq!(
         fs::read_to_string(sentinel).unwrap(),
         "preserve Cargo target state"
@@ -224,6 +280,13 @@ fn installed_cli_bazel_bootstrap_preserves_cargo_override_and_cleaning() {
     assert!(
         paths.artifact_cache.join(".xtask-cache-v1").is_file(),
         "ordinary cleaning must keep the shared artifact cache"
+    );
+    let purge = cli(&workspace, &cache_home, &["+cache", "purge"], false);
+    require_success(&purge, "explicit workspace purge");
+    assert!(!paths.workspace_root.exists() && !paths.binaries.exists());
+    assert!(
+        paths.artifact_cache.join(".xtask-cache-v1").is_file(),
+        "workspace purge must preserve shared artifacts"
     );
 }
 
