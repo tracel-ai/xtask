@@ -1,9 +1,171 @@
 # Bazel builds and cache deployment
 
-Enable `tracel-xtask/bazel` to select native compilation. Configuration changes the selected
-backend's settings; it never enables the Cargo feature. `XTASK_BUILD_BACKEND=cargo` is the explicit
-override for unsupported compilation workflows. Generated Bazel modules do not modify or load a
-repository's existing Bazel configuration.
+Enable `tracel-xtask/bazel` to opt into native compilation. Supported compilation then uses
+Bazel by default. `--cargo`, `--bazel`, and `--auto` select the policy explicitly;
+`XTASK_BUILD_BACKEND` and `[build].backend` provide lower-priority preferences.
+Configuration never enables the Cargo feature. Without that feature, existing
+Cargo behavior remains available and explicit `--bazel` or `--auto` is rejected.
+Generated Bazel modules do not modify or load a repository's existing Bazel configuration.
+
+See [backend modes](backend-modes.md) for source installation, consumer setup,
+configuration precedence, separate bootstrap selection, and session comparisons.
+The framework is v6; the standalone CLI retains version 1.3.0. While these changes
+are unreleased, install that CLI from this checkout with
+`cargo install --path crates/tracel-xtask-cli --locked`; an existing registry
+installation with the same version number may not include the new flags.
+
+## Compilation graph
+
+Cargo resolves the selected packages and their locked dependencies. xtask translates that resolution
+directly into native `rules_rust` library, executable, procedural-macro, and build-script rules. Cargo
+does not run the cached compilation actions, and no second `crate_universe` dependency resolution is
+used. Bazel hashes the declared inputs and reuses action results from its local or remote cache.
+
+The graph preserves Cargo's active target-platform dependencies and separate host and target
+compilation contexts. Build dependencies and procedural macros keep their host features; normal
+dependencies keep their target features. A package used in both contexts receives separate generated
+rules, rather than a combined feature set. Auto sends requests rejected by the native capability
+check to Cargo before native execution. An explicit Bazel selection reports unsupported requests.
+Unsupported or ambiguous translations discovered later during engine initialization or graph
+construction produce an actionable error directing the caller to `--cargo`; auto does not retry
+those failures. Compiler, test, authentication, and TLS errors are also returned without retrying
+through another backend.
+
+## Compilation scheduling
+
+Native Rust library metadata pipelining is enabled by default. Dependent libraries
+can begin compiling after metadata is ready while earlier libraries finish code generation.
+A typed workspace setting can opt out:
+
+```toml
+[bazel]
+pipelined_compilation = false
+```
+
+The same setting applies to builds and output queries. Set it to `false` to
+restore the pinned rules' ordinary scheduling. Omitting it keeps pipelining enabled.
+This changes when dependent libraries can begin compiling; it does not change Cargo's
+selected packages, features, profiles, target platform, or test execution. Cargo backend
+invocations ignore this Bazel setting.
+
+## Compiler flags and diagnostics
+
+Cargo profile flags and ordered user compiler flags are passed as repeatable target and exec
+configuration settings. They remain compilation inputs without changing the fetched compiler
+repository definition. User flags follow profile defaults, preserving their override order. Ordinary flag environment
+variables use Cargo's literal-space parsing and retain quote/backslash bytes; encoded variables
+retain exact argument boundaries and take precedence, including an explicitly empty vector.
+With an explicit Cargo `--target`, user target flags do not apply to host compilation.
+Changing profiles still changes Bazel's compilation mode and can discard its analysis cache;
+this does not eliminate warm configuration-switch overhead.
+
+The managed module applies four small patches to the pinned `rules_rust` version. They preserve
+build-script `cargo:rustc-check-cfg` and `cargo::rustc-check-cfg` declarations, keep Cargo's default
+Clippy warning levels unless the manifest or caller changes them, and pass host compiler settings
+to Clippy. Build scripts receive user-only `CARGO_ENCODED_RUSTFLAGS`, target cfg values and
+Cargo's profile debug-assertion value through separate channels. Feature cfg values retain Cargo's
+ordering, including user cfg values. Unknown cfg names and values still fail when their lint is denied.
+`clippy -- --deny warnings` and manifest lint policies remain effective. The patches are embedded
+in xtask and materialized only in its managed Bazel graph. Doctest snippets use separate
+`RUSTDOCFLAGS` / `CARGO_ENCODED_RUSTDOCFLAGS` and Cargo's rustdoc defaults; the linked
+libraries continue to use the requested compiler profile and `RUSTFLAGS`.
+
+Mixed `lib`/`rlib` plus `cdylib`/`staticlib` declarations are supported when consumed as Rust
+dependencies: the native rule emits the Rust library used by the consumer. Cargo also builds the
+declared foreign ABI artifacts for that dependency; xtask does not emit those unused artifacts.
+Requesting the mixed library itself as a primary output still requires `XTASK_BUILD_BACKEND=cargo`.
+Pure foreign libraries and Rust `dylib` output requests remain unsupported. This output difference
+must be accounted for when comparing compilation work or timings with Cargo.
+
+User compiler flags that change a declared conditional dependency predicate require
+`XTASK_BUILD_BACKEND=cargo`. The native backend checks those predicates before active dependency
+projection, including implicit host flags; it does not silently drop a Cargo-selected dependency.
+Flags remain supported when the predicates retain their original truth values.
+
+## Local cache and configuration
+
+The feature works without an `xtask.toml`: local caching is read/write, shared across workspaces, and
+bounded to 10 GiB of artifact storage. The repository-root configuration is read first, then the
+selected workspace's configuration overrides it. Relative executable, cache, and credential-file
+paths are relative to the configuration file that declares them.
+
+```toml
+[bazel.cache]
+mode = "local"
+max_bytes = 10737418240
+# directory = "/absolute/path/to/shared-artifacts"
+```
+
+By default xtask manages these directories beneath `~/.cache/xtask`:
+
+| Directory | Contents |
+| --- | --- |
+| `bazel/cache/v1` | Shared Bazel action results and content-addressed artifacts |
+| `bazel/workspaces/<checkout-id>` | Generated graphs, cached Cargo resolution, and checkout-specific build outputs |
+| `bazel/runtime` | Verified pinned Bazel executables |
+| `bazel/server` | Bazel installation and repository download caches |
+| `bazel/repository-contents-v1` | Shared extracted reproducible repository trees |
+| `bazel/tmp/bazel-jvm` | Managed JVM temporary files |
+| `targets/bazel-v1/<checkout-id>` | Materialized xtask and other executable outputs |
+
+Set `XTASK_CACHE_HOME` to an absolute directory to relocate the managed root, including JVM temporary
+files. `bazel.cache.directory` relocates only the artifact cache. It must be empty or already marked
+as an xtask-managed cache before xtask can prune or clear it. The `bazel-v1` target namespace lets
+Bazel-built xtask executables coexist with existing cached Cargo target directories. Bootstrap and
+workspace commands retain separate mutable outputs while sharing cached artifacts.
+
+Ordinary native clean uses synchronous `bazel clean` for the workspace and bootstrap outputs, then
+removes materialized executables. It retains generated graphs, cached Cargo resolution, downloaded
+repositories, and Bazel servers, as well as the shared artifact cache. The next build can restore
+cached compilation without repeating dependency provisioning. Failed maintenance preserves the
+generated state and materialized binaries instead of falling back to a full purge.
+
+`xtask +cache status` reports the artifact cache and last build; `doctor` checks the configuration and
+runtime, `prune` applies the configured artifact size limit, and `clear` removes managed local
+artifacts. `purge` explicitly stops this workspace's managed servers and removes its entire generated
+state and materialized executables, preserving shared artifacts and provisioned runtimes. Use
+`clear` and `purge` when both artifact entries and mutable state should be discarded. These commands
+never delete repository sources or remote cache contents.
+
+## Shared extracted repository cache
+
+Bazel 8.4.2's local cache for reproducible fetched repository trees, including eligible
+Rust toolchains, is enabled by default. Set `bazel.repository_contents_cache = false`
+to opt out. The cache lives in `bazel/repository-contents-v1` under the managed root and is
+shared by bootstrap and workspace commands, including separate checkouts. It avoids
+repeated extraction and provisioning; compiled action results still use the artifact cache.
+
+```toml
+[bazel]
+repository_contents_cache = false
+```
+
+Bazel checks each repository's rule and recorded inputs before reuse. Eligible repository
+contents move into the shared cache, and checkout-specific external directories point to them.
+Normal clean, workspace purge, artifact clear, and artifact prune preserve this storage.
+Disabling the option stops new reuse without deleting the existing trees.
+
+This extracted storage is outside `bazel.cache.max_bytes`. Bazel 8.4.2 applies age-based
+collection after five minutes idle, with a fourteen-day unused-entry limit. It has no byte
+budget for this cache. Its shared/exclusive locks coordinate builds and collection across
+servers. Avoid deleting extracted trees during active builds; reclaim them through Bazel's
+collection policy or after shutting down every server using the cache. Archive downloads,
+extracted toolchains, generated state, and compiled artifacts are separate storage costs.
+
+## Executables and tests
+
+Named examples use their Cargo dev dependencies and required features. Native executable builds
+materialize outputs atomically in the Bazel target namespace; rebuilding an example creates an
+immutable output so an earlier returned executable remains usable until explicitly cleaned.
+
+Rust test binaries execute on every invocation in their original package directory. Default test
+selection and explicit `--doc` requests also execute supported documentation tests through stable
+rustdoc. Library and dependency compilation can be cached; snippet compilation and execution run
+again. Target selectors such as `--lib` and `--no-run` omit documentation tests, following Cargo's
+selection rules. Explicit `--doc` overrides `doctest = false`; incompatible target selectors or
+`--doc --no-run` produce an actionable error. Test filters, runtime arguments, and declared build
+environment are forwarded to the test runner. Do not treat a warm test invocation as cached test
+execution.
 
 ## Declared build inputs
 
@@ -30,9 +192,20 @@ preinstalled managed-version Bazel executable can be selected with `XTASK_BAZEL`
 Provision dependencies first before expecting offline operation.
 
 The native backend currently manages host builds on Linux and macOS with x86_64 or arm64 CPUs.
-Undated nightly toolchains, private registries, locally patched dependencies of registry crates,
-custom target specifications, distinct host/target feature contexts, and Cargo settings without a faithful native translation require
-`XTASK_BUILD_BACKEND=cargo`. Keep the existing Cargo backend available for those workflows.
+Undated nightly or beta toolchains, private registry mappings, custom target specifications,
+cross-compilation that requires unmanaged target linkers, and Cargo settings without a faithful
+native translation require `XTASK_BUILD_BACKEND=cargo`. Examples include custom runners or compiler
+wrappers, profile package/build overrides, LTO, incremental compiler flags, and undeclared build
+environment. Select the Cargo override for those workflows; xtask does not silently change their
+compilation semantics.
+
+`RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` selecting `target-cpu=native` require the Cargo
+override: the actual CPU model is not represented by the portable shared-cache platform key.
+An explicit named CPU remains a declared compiler input and can use the native backend.
+
+Selected procedural-macro tests with dev-dependencies also require the Cargo override until their
+separate test-unit dependency contexts are represented. This includes unit, integration, and
+documentation tests of that procedural-macro package.
 
 Crates that consume an absolute `CARGO_MANIFEST_DIR` retain the original package directory for
 Cargo compatibility. That path becomes an action input and can limit reuse across distinct

@@ -17,6 +17,10 @@
 
 ## Table of Contents
 
+- [Native Bazel builds in v6](#native-bazel-builds-in-v6)
+  - [Choose a build backend](#choose-a-build-backend)
+  - [Shared local cache](#shared-local-cache)
+  - [Remote cache and write access](#remote-cache-and-write-access)
 - [Getting Started](#getting-started)
   - [Install xtask CLI](#install-xtask-cli)
     - [Persistent xtask build cache](#persistent-xtask-build-cache)
@@ -25,7 +29,6 @@
     - [Manually](#manually)
   - [Bootstrap main.rs](#bootstrap-mainrs)
   - [Feature selection](#feature-selection)
-  - [Native Bazel builds in v6](#native-bazel-builds-in-v6)
   - [Migrating from v4 to v5](#migrating-from-v4-to-v5)
 - [Conventions](#conventions)
   - [Repository structure](#repository-structure)
@@ -87,6 +90,101 @@ These commands are not specific to Tracel repositories and they should be pretty
 a cargo workspace as well as other repositories where Rust is not necessarily the only language. The commands can be easily
 extended using handy proc macros and by following some patterns described in this README.
 
+## Native Bazel builds in v6
+
+xtask v6 can compile Rust targets directly with Bazel and reuse build artifacts across repositories.
+Enable the `bazel` Cargo feature in your repository's xtask crate alongside the commands you use:
+
+```toml
+[dependencies]
+tracel-xtask = { version = "6.0.0", features = ["build", "compile", "check", "test", "bazel"] }
+```
+
+Without `bazel`, the existing Cargo behavior is preserved. The `all` and `utils-all` features do not
+enable Bazel. Cargo manifests and lockfiles remain the dependency source; xtask manages the generated
+Bazel graph, runtime and caches outside the checkout.
+
+### Choose a build backend
+
+With the feature enabled, select one mutually exclusive global mode:
+
+```sh
+xtask --cargo build
+xtask --bazel build
+xtask --auto build
+```
+
+| Mode | Behavior |
+| --- | --- |
+| `--cargo` | Use Cargo and its normal incremental build state. |
+| `--bazel` | Use native Bazel compilation and its local or remote artifact cache. |
+| `--auto` | Use local observations to choose a backend for each supported build request. |
+
+Auto favors Cargo for fresh or unproven inputs and can use Bazel to restore a previously built state.
+It learns from successful invocations, including explicit Bazel runs, and does not run extra builds
+for calibration. It makes separate choices for compiling the cached xtask frontend and the requested
+workspace build. Selection is a performance hint; compiler and test failures remain failures.
+Use `XTASK_BACKEND_VERBOSE=1` to see each choice and its reason.
+
+Choose a default in `xtask.toml` at the repository or Cargo workspace root:
+
+```toml
+[build]
+backend = "auto" # cargo, bazel, or auto
+```
+
+The precedence is an explicit flag, `XTASK_BUILD_BACKEND`, configuration, then the existing default:
+Cargo without the feature, native Bazel for supported operations with it. Explicit `--bazel` and
+`--auto` require the feature. The standalone CLI applies the mode before compiling xtask itself;
+a `cargo xtask` alias has already used Cargo for that step, so its mode controls downstream commands.
+Mixed monorepos resolve each xtask workspace independently.
+
+Cargo often has the advantage for fresh local edits; Bazel can save time when restoring cached work.
+Auto does not guarantee the fastest build. See [backend selection](docs/backend-modes.md) for its
+history, scope and limitations, and the [Burn measurements](docs/bazel-burn-benchmark.md) for a measured
+editing session including setup costs and laptop-load caveats.
+
+### Shared local cache
+
+Local read/write caching works without configuration. By default, artifacts are shared across
+repositories in `~/.cache/xtask/bazel/cache/v1`, with a 10 GiB artifact budget. Mutable outputs stay
+separate per checkout. Bazel-built xtask executables live in `~/.cache/xtask/targets/bazel-v1` alongside
+the existing Cargo cache under `targets/v1`. `XTASK_CACHE_HOME` relocates the managed cache root.
+
+```toml
+[bazel.cache]
+mode = "local"
+max_bytes = 10737418240
+```
+
+Workspace settings override repository settings; relative paths resolve beside the declaring file.
+Native clean preserves shared artifacts. Inspect or maintain them with `xtask +cache status`,
+`xtask +cache doctor`, `xtask +cache prune`, or `xtask +cache clear`.
+
+### Remote cache and write access
+
+A remote cache supplements the local cache and defaults to read-only access over HTTPS or gRPC with TLS:
+
+```toml
+[bazel.cache]
+mode = "remote"
+
+[bazel.cache.remote]
+url = "grpcs://cache.example.com"
+access = "read-only"
+credential_helper = "/absolute/path/to/cache-credentials"
+```
+
+Authorized developers or CI can select `access = "read-write"` with a credential helper or mTLS client
+certificate and key. Keep credentials outside tracked configuration. The server must enforce upload
+permissions; the client setting alone grants no authorization. A workspace remote block replaces the
+entire inherited block, including credential references.
+
+See [Bazel setup and deployment](docs/bazel.md) for supported platforms, offline provisioning, declared
+build inputs, cache management and unsupported workflows. Native test binaries run on every invocation;
+their compilation can be cached. Specialized Cargo workflows keep their existing path by default;
+forcing an unsupported native workflow reports an error. Remote execution is outside the v6 backend.
+
 ## Getting Started
 
 ### Install xtask CLI
@@ -95,9 +193,16 @@ extended using handy proc macros and by following some patterns described in thi
 cargo install tracel-xtask-cli
 ```
 
+The framework is version `6.0.0`; the CLI is versioned independently and remains `1.3.0` in this
+checkout. To use this checkout's backend-mode support, install the CLI from the repository root:
+
+```sh
+cargo install --path crates/tracel-xtask-cli --locked --force
+```
+
 #### Persistent xtask build cache
 
-By default, the installed CLI compiles and runs the repository-local xtask with Cargo's release profile. It
+For a Cargo-only xtask, the installed CLI compiles and runs the repository-local frontend with Cargo's release profile. It
 keeps that build in a repository- and toolchain-specific Cargo target directory under
 `~/.cache/xtask/targets/v1/<clone-parent>/<repository>/[<workspace>/]<xtask-package>/<toolchain>`,
 outside the repository's `target` directory. Cargo still rebuilds the xtask when its inputs change,
@@ -130,9 +235,11 @@ xtask +clean
 xtask +n +clean
 ```
 
-Both forms execute `cargo clean --target-dir <external-target>`. In a standard repository they
-clean the root xtask cache. In a monorepo they clean the corresponding cache for every discovered
-subrepo. `+clean` does not accept additional arguments or selectors.
+With Cargo selected, these forms execute `cargo clean --target-dir <external-target>`. Bazel mode
+cleans the native workspace and frontend outputs; Auto cleans both output sets. Shared Bazel artifacts
+are retained. In a standard repository this applies to the root xtask; in a monorepo it applies to
+every discovered subrepo. The backend flag may accompany `+clean`, for example `xtask --auto +clean`;
+additional command arguments and subrepo selectors are not accepted.
 
 ### Setting Up a Cargo Workspace with an xtask binary crate
 
@@ -217,7 +324,7 @@ xtask --help
 
 ### Feature selection
 
-Version 5 selects base commands through Cargo features instead of arguments to `#[macros::base_commands]`.
+Versions 5 and later select base commands through Cargo features instead of arguments to `#[macros::base_commands]`.
 Default features enable no base commands, so choose only the commands the repository uses:
 
 | Feature           | Generated CLI command |
@@ -259,83 +366,6 @@ Command modules, argument types, and optional prelude exports are also feature-g
 when extending that base command or importing it directly. For example, extending `BuildCmdArgs` requires `build`.
 Custom-only command enums are supported without enabling any base command, and custom commands can opt into just the
 utilities they need through the `utils-*` features.
-
-### Native Bazel builds in v6
-
-The `bazel` Cargo feature selects native Bazel compilation. Existing command features, `all`, and
-`utils-all` continue using Cargo unless `bazel` is explicitly enabled. Existing commands and custom
-subprocess helpers keep their interfaces.
-
-```toml
-[dependencies]
-tracel-xtask = { version = "6", features = ["build", "compile", "check", "test", "bazel"] }
-```
-
-The installed `xtask` CLI detects this feature before compiling the repository's xtask binary.
-It also uses Bazel for that bootstrap build. A `cargo xtask` alias still compiles the xtask binary
-with Cargo, then uses Bazel for supported commands. Mixed monorepos choose the backend independently
-for each xtask package. Setting `XTASK_BUILD_BACKEND=cargo` selects the Cargo path for the complete
-invocation.
-
-```bash
-xtask build
-xtask test unit
-XTASK_BUILD_BACKEND=cargo xtask build
-xtask +cache status
-xtask +cache doctor
-xtask +cache prune
-xtask +cache clear
-```
-
-Bazel builds individual Rust targets, including libraries, binaries, build scripts, examples, and
-test binaries. Unit and integration tests run whenever requested; their compilation is cached.
-Documentation, Miri, coverage, formatting, dependency tools, and other specialized workflows continue
-using Cargo. Unsupported build inputs produce an actionable error; they never silently retry with
-different build semantics. Generic `utils::process` helpers always execute the program requested by
-the caller. Compilation helpers and the new `utils::build` API select the configured backend.
-
-On Linux and macOS (x86_64 and arm64), the first Bazel invocation provisions a pinned executable and
-verifies its published SHA-256 digest. Set `XTASK_BAZEL` to a preinstalled executable of the managed
-version when working offline. Cargo manifests and lockfiles remain the dependency source; generated
-Bazel files live outside the checkout.
-
-The default cache is shared across repositories at `~/.cache/xtask/bazel/cache/v1`, with a 10 GiB
-budget. Each checkout has separate mutable Bazel state under `~/.cache/xtask/bazel/workspaces`.
-Bazel-built xtask executables use `~/.cache/xtask/targets/bazel-v1`, preserving existing Cargo caches
-under `targets/v1`. Native cleaning removes the selected workspace's mutable outputs and keeps shared
-cached artifacts; package, profile, and target restrictions on native clean require the Cargo override.
-`+cache clear` explicitly clears the shared cache. `XTASK_CACHE_HOME` overrides the xtask cache root
-for isolated CI or testing.
-
-No configuration is necessary for local read/write caching. Put optional settings in `xtask.toml`
-at the repository root or Cargo workspace root. Workspace settings override repository settings;
-relative paths are resolved beside the file that declares them. A workspace remote-cache block
-replaces the entire inherited block, including its credential references.
-
-```toml
-[bazel.cache]
-mode = "local"
-max_bytes = 10737418240
-```
-
-Remote caching keeps the local read/write cache active and uses Bazel's native HTTPS or gRPC-over-TLS
-protocol. Remote access defaults to read-only:
-
-```toml
-[bazel.cache]
-mode = "remote"
-
-[bazel.cache.remote]
-url = "grpcs://cache.example.com"
-access = "read-only"
-credential_helper = "/absolute/path/to/cache-credentials"
-```
-
-Authorized developers and CI can set `access = "read-write"` with a credential helper or mTLS client
-certificate and key. Credentials must be managed outside tracked configuration. The server must
-enforce upload permissions; changing a client setting grants no authorization. See
-[Bazel deployment and benchmarking](docs/bazel.md) for setup, declared build inputs, and performance
-validation. Remote execution is not part of v6.
 
 ### Migrating from v4 to v5
 
@@ -410,7 +440,8 @@ xtask build
 
 ### Global options
 
-The following options are global and precede the actual command on the command line.
+Place the following shared options before the command. The [backend flags](#choose-a-build-backend)
+are also global and may appear before or after a subcommand, before any literal `--` separator.
 
 #### Environment
 
