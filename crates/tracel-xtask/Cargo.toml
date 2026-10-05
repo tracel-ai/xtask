@@ -55,6 +55,8 @@ aws-secrets = [
     "tracel-xtask-macros/aws-secrets",
     "utils-aws-cli",
 ]
+# Explicit opt-in: legacy aggregate features retain the Cargo backend.
+bazel = ["tracel-xtask-utils/bazel", "utils-process"]
 build = ["tracel-xtask-macros/build", "utils-process", "utils-workspace"]
 bump = ["tracel-xtask-macros/bump", "utils-cargo"]
 check = ["tracel-xtask-macros/check", "utils-cargo", "utils-workspace"]
@@ -227,8 +229,8 @@ resvg = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 strum = { workspace = true }
-tracel-xtask-macros = { path = "../tracel-xtask-macros", version = "=5.3.0" }
-tracel-xtask-utils = { path = "../tracel-xtask-utils", version = "=5.3.0", default-features = false, features = ["clap", "environment"] }
+tracel-xtask-macros = { path = "../tracel-xtask-macros", version = "=6.0.0" }
+tracel-xtask-utils = { path = "../tracel-xtask-utils", version = "=6.0.0", default-features = false, features = ["clap", "environment"] }
 ureq = { workspace = true, optional = true }
 
 [dev-dependencies]

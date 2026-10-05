@@ -667,6 +667,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2175,7 +2185,7 @@ checksum = "756daf9b1013ebe47a8776667b466417e2d4c5679d441c26230efd9ef78692db"
 
 [[package]]
 name = "tracel-xtask"
-version = "5.3.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2196,17 +2206,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracel-xtask-build"
+version = "6.0.0"
+dependencies = [
+ "anyhow",
+ "fs2",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "tracel-xtask-cli"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "home",
+ "serde_json",
  "tempfile",
  "toml_edit 0.24.1+spec-1.1.0",
+ "tracel-xtask-build",
 ]
 
 [[package]]
 name = "tracel-xtask-macros"
-version = "5.3.0"
+version = "6.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2215,7 +2241,7 @@ dependencies = [
 
 [[package]]
 name = "tracel-xtask-utils"
-version = "5.3.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2233,8 +2259,10 @@ dependencies = [
  "serde_json",
  "serial_test",
  "strum",
+ "tempfile",
  "time",
  "toml",
+ "tracel-xtask-build",
  "ureq",
  "zip",
 ]
@@ -2707,7 +2735,7 @@ dependencies = [
 
 [[package]]
 name = "xtask-feature-tests"
-version = "5.3.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2717,7 +2745,7 @@ dependencies = [
 
 [[package]]
 name = "xtask-tests"
-version = "5.3.0"
+version = "6.0.0"
 dependencies = [
  "dotenvy",
  "log",

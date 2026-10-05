@@ -1,10 +1,10 @@
 use anyhow::Ok;
 use strum::IntoEnumIterator;
 use tracel_xtask_utils::{
+    build::{run_cargo_for_package, run_cargo_for_workspace},
     endgroup,
     environment::Environment,
     group,
-    process::{run_process_for_package, run_process_for_workspace},
     workspace::{WorkspaceMemberType, get_workspace_members},
 };
 
@@ -24,8 +24,7 @@ pub(crate) fn run_clean(target: &Target, args: &CleanCmdArgs) -> anyhow::Result<
         Target::Workspace => {
             group!("Clean Workspace");
             let cmd_args = vec!["clean", "--color", "always"];
-            run_process_for_workspace(
-                "cargo",
+            run_cargo_for_workspace(
                 &cmd_args,
                 None,
                 &args.exclude,
@@ -46,8 +45,7 @@ pub(crate) fn run_clean(target: &Target, args: &CleanCmdArgs) -> anyhow::Result<
 
             for member in members {
                 let cmd_args = vec!["clean", "-p", &member.name, "--color", "always"];
-                run_process_for_package(
-                    "cargo",
+                run_cargo_for_package(
                     &member.name,
                     &cmd_args,
                     None,

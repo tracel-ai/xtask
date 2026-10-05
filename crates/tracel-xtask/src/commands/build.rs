@@ -1,10 +1,10 @@
 use anyhow::Ok;
 use strum::IntoEnumIterator;
 use tracel_xtask_utils::{
+    build::{run_cargo_for_package, run_cargo_for_workspace},
     endgroup,
     environment::Environment,
     group,
-    process::{run_process_for_package, run_process_for_workspace},
     workspace::{WorkspaceMemberType, get_workspace_members},
 };
 
@@ -41,8 +41,7 @@ pub(crate) fn run_build(target: &Target, args: &BuildCmdArgs) -> anyhow::Result<
                 cmd_args.push(&features_str);
             }
 
-            run_process_for_workspace(
-                "cargo",
+            run_cargo_for_workspace(
                 &cmd_args,
                 None,
                 &args.exclude,
@@ -77,8 +76,7 @@ pub(crate) fn run_build(target: &Target, args: &BuildCmdArgs) -> anyhow::Result<
                     cmd_args.push(&features_str);
                 }
 
-                run_process_for_package(
-                    "cargo",
+                run_cargo_for_package(
                     &member.name,
                     &cmd_args,
                     None,

@@ -17,6 +17,7 @@ use std::{
 };
 
 use toml_edit::DocumentMut;
+use tracel_xtask_build::{BuildRequest, Engine, discover_bazel_feature};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolchainOverride {
@@ -172,9 +173,18 @@ fn persistent_target_dir_under(
 }
 
 fn persistent_target_dir(workspace: &Workspace) -> Result<PathBuf, String> {
-    let home = home::home_dir()
-        .ok_or_else(|| "failed to resolve the home directory for the xtask cache".to_string())?;
-    let cache_root = home.join(".cache").join("xtask").join("targets");
+    let cache_root = match env::var_os("XTASK_CACHE_HOME") {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err("XTASK_CACHE_HOME must be an absolute directory".into());
+            }
+            path.join("targets")
+        }
+        None => home::home_dir()
+            .ok_or_else(|| "failed to resolve the home directory for the xtask cache".to_string())?
+            .join(".cache/xtask/targets"),
+    };
     let repository = repository_identity(&workspace.git_root);
     Ok(persistent_target_dir_under(
         &cache_root,
@@ -312,6 +322,16 @@ enum RepoExecutionOutcome {
 fn main() -> ExitCode {
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
     let toolchain = take_toolchain_override(&mut args);
+
+    if args.first().is_some_and(|arg| arg == "+cache") {
+        return match run_cache_command(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     if is_skill_invocation(&args) {
         if args.len() > 1 {
@@ -665,7 +685,15 @@ fn clean_xtask_caches(git_root: &Path, toolchain: Option<ToolchainOverride>) -> 
 
     for workspace in &workspaces {
         let target_dir = xtask_target_dir(workspace)?;
-        clean_xtask_target(workspace, &target_dir)?;
+        if workspace_uses_bazel(workspace)? {
+            let build_workspace = bazel_workspace_path(workspace);
+            let config = tracel_xtask_build::config::Config::load(git_root, build_workspace)
+                .map_err(|error| format!("cannot load Bazel configuration: {error:#}"))?;
+            tracel_xtask_build::cache::clean_workspace(&config, build_workspace)
+                .map_err(|error| format!("cannot clean Bazel build outputs: {error:#}"))?;
+        } else {
+            clean_xtask_target(workspace, &target_dir)?;
+        }
     }
 
     eprintln!(
@@ -1259,6 +1287,173 @@ fn xtask_run_command(ws: &Workspace, target_dir: &Path) -> Command {
     cmd
 }
 
+/// Select the backend before compiling the repository's xtask binary.
+/// A configuration file alone never enables Bazel.
+fn workspace_uses_bazel(ws: &Workspace) -> Result<bool, String> {
+    if env::var("XTASK_BUILD_BACKEND").as_deref() == Ok("cargo") {
+        return Ok(false);
+    }
+    let manifest = match &ws.xtask {
+        XtaskInvocation::ManifestPath { manifest_path, .. } => manifest_path.clone(),
+        XtaskInvocation::WorkspaceMember { package } => find_package_manifest(&ws.path, package)?,
+    };
+    let enabled = discover_bazel_feature(
+        &manifest,
+        ws.xtask.package_name(),
+        ws.toolchain.map(|toolchain| match toolchain {
+            ToolchainOverride::Nightly => "nightly",
+        }),
+    )
+    .map_err(|error| format!("failed to detect xtask's Bazel feature: {error:#}"))?;
+    bootstrap_uses_bazel(enabled, |name| env::var(name).ok())
+}
+
+fn bootstrap_uses_bazel(
+    enabled: bool,
+    environment: impl Fn(&str) -> Option<String>,
+) -> Result<bool, String> {
+    if !enabled {
+        return Ok(false);
+    }
+    match environment("XTASK_BUILD_BACKEND").as_deref() {
+        Some("cargo") => return Ok(false),
+        None | Some("bazel") => {}
+        Some(value) => {
+            return Err(format!(
+                "Unknown XTASK_BUILD_BACKEND '{value}'; expected 'cargo' or 'bazel'"
+            ));
+        }
+    }
+    let instrumented = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"]
+        .into_iter()
+        .filter_map(&environment)
+        .any(|flags| flags.contains("instrument-coverage") || flags.contains("sanitizer"));
+    Ok(!instrumented && environment("LLVM_PROFILE_FILE").is_none())
+}
+
+fn find_package_manifest(workspace: &Path, package: &str) -> Result<PathBuf, String> {
+    let manifest = workspace.join("Cargo.toml");
+    let source = fs::read_to_string(&manifest)
+        .map_err(|error| format!("failed to read {}: {error}", manifest.display()))?;
+    let doc = source
+        .parse::<DocumentMut>()
+        .map_err(|error| format!("failed to parse {}: {error}", manifest.display()))?;
+    if doc
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        == Some(package)
+    {
+        return Ok(manifest);
+    }
+    let members = doc
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .ok_or_else(|| format!("no workspace members in {}", manifest.display()))?;
+    for candidate in collect_workspace_dirs(workspace, members)? {
+        let path = candidate.join("Cargo.toml");
+        if !path.is_file() {
+            continue;
+        }
+        let source = fs::read_to_string(&path)
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        let doc = source
+            .parse::<DocumentMut>()
+            .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
+        if doc
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+            == Some(package)
+        {
+            return Ok(path);
+        }
+    }
+    Err(format!(
+        "cannot find the manifest for xtask package {package}"
+    ))
+}
+
+fn prepared_xtask_command(ws: &Workspace, target_dir: &Path) -> Result<(Command, bool), String> {
+    if !workspace_uses_bazel(ws)? {
+        clean_legacy_dev_target(ws, target_dir)?;
+        return Ok((xtask_run_command(ws, target_dir), false));
+    }
+    let package = ws.xtask.package_name();
+    let mut cargo_args = vec![
+        "build",
+        "--release",
+        "--package",
+        package,
+        "--bin",
+        &ws.xtask_bin,
+    ];
+    if let Some(toolchain) = ws.toolchain {
+        cargo_args.insert(0, toolchain.as_rustup_arg());
+    }
+    let manifest_arg;
+    if let XtaskInvocation::ManifestPath { manifest_path, .. } = &ws.xtask {
+        manifest_arg = manifest_path.to_string_lossy().into_owned();
+        cargo_args.extend(["--manifest-path", &manifest_arg]);
+    }
+    let toolchain_env = ws
+        .toolchain
+        .map(|_| std::collections::HashMap::from([("RUSTUP_TOOLCHAIN", "nightly")]));
+    let request = BuildRequest::from_cargo_args(&cargo_args, &ws.path, toolchain_env)
+        .map_err(|error| format!("cannot prepare Bazel xtask build: {error:#}"))?;
+    let engine =
+        Engine::new_with_config_workspace(bazel_workspace_path(ws), &ws.git_root, &ws.path)
+            .map_err(|error| format!("cannot initialize Bazel: {error:#}"))?
+            .for_bootstrap();
+    let binary = engine
+        .build_binary(&request, package, &ws.xtask_bin)
+        .map_err(|error| format!("Bazel xtask build failed: {error:#}"))?;
+    eprintln!(
+        "📦 Bazel artifact cache: {}",
+        engine.paths().artifact_cache.display()
+    );
+    eprintln!("📦 Persistent xtask binary: {}", binary.display());
+    let mut command = Command::new(binary);
+    command.current_dir(&ws.path).env("XTASK_CLI", "1");
+    apply_toolchain_env(&mut command, ws.toolchain);
+    if ws.dir_name != "root" {
+        command.env("XTASK_MONOREPO", "1");
+    }
+    Ok((command, true))
+}
+
+fn bazel_workspace_path(ws: &Workspace) -> &Path {
+    match &ws.xtask {
+        XtaskInvocation::ManifestPath { manifest_path, .. } => {
+            manifest_path.parent().unwrap_or(&ws.path)
+        }
+        XtaskInvocation::WorkspaceMember { .. } => &ws.path,
+    }
+}
+
+fn run_cache_command(args: &[OsString]) -> Result<(), String> {
+    use tracel_xtask_build::cache::{CacheOperation, manage_cache};
+    let [operation] = args else {
+        return Err("usage: xtask +cache <status|doctor|prune|clear>".into());
+    };
+    let operation = match operation.to_str() {
+        Some("status") => CacheOperation::Status,
+        Some("doctor") => CacheOperation::Doctor,
+        Some("prune") => CacheOperation::Prune,
+        Some("clear") => CacheOperation::Clear,
+        _ => return Err("usage: xtask +cache <status|doctor|prune|clear>".into()),
+    };
+    let cwd = env::current_dir().map_err(|error| error.to_string())?;
+    let root = git_repo_root().unwrap_or_else(|_| cwd.clone());
+    let workspace = find_subrepo_workspace_root(&cwd, &root, None)?
+        .map(|workspace| workspace.path)
+        .unwrap_or_else(|| root.clone());
+    let report = manage_cache(&root, &workspace, operation)
+        .map_err(|error| format!("cache operation failed: {error:#}"))?;
+    println!("{report}");
+    Ok(())
+}
+
 fn run_help_one(ws: &Workspace) -> Result<u8, String> {
     let is_subrepo = ws.dir_name != "root";
     let target_dir = xtask_target_dir(ws)?;
@@ -1267,13 +1462,13 @@ fn run_help_one(ws: &Workspace) -> Result<u8, String> {
         emojis::print_run_header(&emojis::format_repo_label(&ws.dir_name));
     }
 
-    clean_legacy_dev_target(ws, &target_dir)?;
-
     eprintln!("🔧 Preparing xtask:{}...", ws.dir_name);
-    eprintln!("📦 Persistent cache: {}", target_dir.display());
-
-    let mut cmd = xtask_run_command(ws, &target_dir);
-    cmd.arg("--").arg("--help").current_dir(&ws.path);
+    let (mut cmd, bazel) = prepared_xtask_command(ws, &target_dir)?;
+    if !bazel {
+        eprintln!("📦 Persistent cache: {}", target_dir.display());
+        cmd.arg("--");
+    }
+    cmd.arg("--help").current_dir(&ws.path);
 
     let status = cmd.status().map_err(|e| {
         format!(
@@ -1322,13 +1517,13 @@ fn exec_cargo_xtask(git_root: &Path, ws: &Workspace, args: &[OsString]) -> Resul
 
     sync_workspace_dependencies(git_root, std::slice::from_ref(ws))?;
 
-    clean_legacy_dev_target(ws, &target_dir)?;
-
     eprintln!("🔧 Preparing xtask:{}...", ws.dir_name);
-    eprintln!("📦 Persistent cache: {}", target_dir.display());
-
-    let mut cmd = xtask_run_command(ws, &target_dir);
-    cmd.arg("--").args(args).current_dir(&ws.path);
+    let (mut cmd, bazel) = prepared_xtask_command(ws, &target_dir)?;
+    if !bazel {
+        eprintln!("📦 Persistent cache: {}", target_dir.display());
+        cmd.arg("--");
+    }
+    cmd.args(args).current_dir(&ws.path);
 
     let status = cmd
         .status()
@@ -1405,6 +1600,7 @@ fn show_xtask_cli_help(
     println!("-----");
     println!("  {cli_name} [+nightly|+n] [:<subrepo> ...|:all] [<xtask args...>]");
     println!("  {cli_name} [+nightly|+n] +clean");
+    println!("  {cli_name} +cache <status|doctor|prune|clear>");
     println!("  {cli_name} +skill");
     println!("  {cli_name} +sync");
     println!("  {cli_name} +update");
@@ -1428,6 +1624,13 @@ fn show_xtask_cli_help(
     println!("  - `+clean`    Runs `cargo clean` for the default persistent xtask cache.");
     println!("                In a monorepo, cleans every discovered subrepo cache.");
     println!("                Use `+n +clean` to clean the nightly cache instead.");
+    println!(
+        "                With the bazel feature, removes Bazel outputs and keeps the shared cache."
+    );
+    println!("  - `+cache`    Inspects or manages the shared Bazel artifact cache.");
+    println!(
+        "                `clear` explicitly removes cached artifacts; ordinary cleaning keeps them."
+    );
     println!("  - `+sync`     Syncs dependencies in the root repo or every subrepo");
     println!("                in both directions, then updates Cargo.lock without compiling.");
     println!("  - `+update`   Updates the installed CLI with `cargo install tracel-xtask-cli`.");

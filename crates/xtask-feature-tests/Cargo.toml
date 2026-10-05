@@ -1,11 +1,12 @@
 [package]
 name = "xtask-feature-tests"
-version = "5.3.0"
+version = "6.0.0"
 edition = "2024"
 publish = false
 
 [features]
 default = []
+bazel = ["tracel-xtask/bazel"]
 all = ["tracel-xtask/all"]
 aws-container = ["tracel-xtask/aws-container"]
 aws-secrets = ["tracel-xtask/aws-secrets"]
@@ -34,4 +35,4 @@ vulnerabilities = ["tracel-xtask/vulnerabilities"]
 anyhow = { workspace = true }
 clap = { workspace = true }
 strum = { workspace = true }
-tracel-xtask = { path = "../tracel-xtask", version = "=5.3.0", default-features = false }
+tracel-xtask = { path = "../tracel-xtask", version = "=6.0.0", default-features = false }

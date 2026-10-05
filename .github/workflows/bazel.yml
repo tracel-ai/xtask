@@ -1,0 +1,118 @@
+name: Bazel
+
+on:
+  push:
+    branches: [main]
+  pull_request: {}
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Native Rust actions (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      XTASK_CACHE_HOME: ${{ runner.temp }}/xtask-bazel-native
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust
+        uses: tracel-ai/github-actions/install-rust@v11
+        with:
+          rust-toolchain: stable
+          cache-key: bazel-${{ matrix.os }}
+      - name: Build engine unit tests
+        run: cargo test --package tracel-xtask-build --lib
+      - name: Cargo backend compatibility
+        run: cargo test --package tracel-xtask-utils --no-default-features --features process,helpers build::tests
+      - name: Bazel opt-in routing
+        run: cargo test --package tracel-xtask-utils --no-default-features --features bazel,helpers build::tests
+      - name: Bazel-enabled consumer commands compile
+        run: cargo check --package xtask-feature-tests --no-default-features --features bazel,build,compile,check,test,clean,validate
+      - name: Native compilation, tests, and cache restoration
+        run: cargo test --package tracel-xtask-build --test native_bazel -- --ignored --nocapture
+      - name: Installed CLI bootstrap and legacy Cargo override
+        run: cargo test --package tracel-xtask-cli --test bazel_bootstrap -- --ignored --nocapture
+
+  remote:
+    name: TLS remote caching and write authorization
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      XTASK_TEST_REMOTE_CACHE_URL: https://localhost:9090
+      XTASK_TEST_REMOTE_CACHE_CA: ${{ runner.temp }}/bazel-remote-fixture/tls/ca.pem
+      XTASK_TEST_REMOTE_CACHE_WRITER_HELPER: ${{ runner.temp }}/bazel-remote-fixture/writer-helper
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust
+        uses: tracel-ai/github-actions/install-rust@v11
+        with:
+          rust-toolchain: stable
+          cache-key: bazel-remote-linux
+      - name: Create ephemeral TLS certificate and writer credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/bazel-remote-fixture"
+          mkdir -p "$fixture/tls" "$fixture/data"
+          chmod 700 "$fixture/tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj '/CN=xtask-test-ca' -keyout "$fixture/tls/ca.key" \
+            -out "$fixture/tls/ca.pem" 2>/dev/null
+          openssl req -newkey rsa:2048 -nodes -subj '/CN=localhost' \
+            -keyout "$fixture/tls/server.key" -out "$fixture/tls/server.csr" 2>/dev/null
+          printf '%s\n' 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
+            'extendedKeyUsage=serverAuth' > "$fixture/tls/server.ext"
+          openssl x509 -req -in "$fixture/tls/server.csr" -CA "$fixture/tls/ca.pem" \
+            -CAkey "$fixture/tls/ca.key" -CAcreateserial -days 1 \
+            -extfile "$fixture/tls/server.ext" -out "$fixture/tls/server.pem" 2>/dev/null
+          python3 - <<'PY'
+          import base64, json, os, pathlib, secrets, subprocess
+          fixture = pathlib.Path(os.environ["RUNNER_TEMP"]) / "bazel-remote-fixture"
+          password = secrets.token_urlsafe(32)
+          hashed = subprocess.run(["openssl", "passwd", "-apr1", "-stdin"],
+                                  input=password + "\n", text=True, capture_output=True, check=True).stdout.strip()
+          (fixture / "tls/htpasswd").write_text("writer:" + hashed + "\n")
+          token = base64.b64encode(("writer:" + password).encode()).decode()
+          credentials = fixture / "credentials.json"
+          credentials.write_text(json.dumps({"headers": {"Authorization": ["Basic " + token]}}))
+          credentials.chmod(0o600)
+          helper = fixture / "writer-helper"
+          helper.write_text("#!/bin/sh\ncat '" + str(credentials) + "'\n")
+          helper.chmod(0o700)
+          PY
+      - name: Start pinned bazel-remote with server-enforced writes
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/bazel-remote-fixture"
+          # Official v2.5.1 multi-platform image, pinned by its published digest.
+          docker run --detach --name xtask-bazel-remote --user "$(id -u):$(id -g)" \
+            --publish 127.0.0.1:9090:8080 \
+            --mount "type=bind,src=$fixture/data,dst=/data" \
+            --mount "type=bind,src=$fixture/tls,dst=/certs,readonly" \
+            buchgr/bazel-remote-cache:v2.5.1@sha256:37c9bf6a9c1763b0301882f2cb20a9d4cf54b46164e621cf6645bdbcc445acd4 \
+            --dir /data --max_size 1 --http_address 0.0.0.0:8080 --grpc_address none \
+            --tls_cert_file /certs/server.pem --tls_key_file /certs/server.key \
+            --min_tls_version 1.2 --htpasswd_file /certs/htpasswd --allow_unauthenticated_reads
+          ready=false
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail --cacert "$XTASK_TEST_REMOTE_CACHE_CA" \
+              "$XTASK_TEST_REMOTE_CACHE_URL/status" >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = true
+      - name: Remote artifact restoration and read-only access
+        run: cargo test --package tracel-xtask-build --test remote_cache -- --ignored --nocapture
+      - name: Stop remote cache
+        if: always()
+        run: docker rm --force xtask-bazel-remote >/dev/null 2>&1 || true

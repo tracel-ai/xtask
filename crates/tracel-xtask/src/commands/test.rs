@@ -5,10 +5,10 @@ use clap::ValueEnum;
 use log::info;
 use strum::IntoEnumIterator;
 use tracel_xtask_utils::{
+    build::{run_cargo_for_package, run_cargo_for_workspace},
     endgroup,
     environment::{Environment, EnvironmentName},
     group,
-    process::{run_process_for_package, run_process_for_workspace},
     rustup::{is_current_toolchain_nightly, rustup_add_component},
     workspace::{WorkspaceMember, WorkspaceMemberType, get_workspace_members},
 };
@@ -171,8 +171,7 @@ pub fn run_unit(target: &Target, args: &TestCmdArgs) -> Result<()> {
             push_cargo_optional_args(&mut cmd_args, args);
             push_test_harness_args(&mut cmd_args, args);
 
-            run_process_for_workspace(
-                "cargo",
+            run_cargo_for_workspace(
                 &cmd_args.iter().map(String::as_str).collect::<Vec<_>>(),
                 args.miri.and_then(MiriMode::envs),
                 &args.exclude,
@@ -227,8 +226,7 @@ pub fn run_unit_test(member: &WorkspaceMember, args: &TestCmdArgs) -> Result<()>
     push_cargo_optional_args(&mut cmd_args, args);
     push_test_harness_args(&mut cmd_args, args);
 
-    run_process_for_package(
-        "cargo",
+    run_cargo_for_package(
         &member.name,
         &cmd_args.iter().map(String::as_str).collect::<Vec<_>>(),
         args.miri.and_then(MiriMode::envs),
@@ -270,8 +268,7 @@ pub fn run_integration(target: &Target, args: &TestCmdArgs) -> Result<()> {
             push_cargo_optional_args(&mut cmd_args, args);
             push_test_harness_args(&mut cmd_args, args);
 
-            run_process_for_workspace(
-                "cargo",
+            run_cargo_for_workspace(
                 &cmd_args.iter().map(String::as_str).collect::<Vec<_>>(),
                 args.miri.and_then(MiriMode::envs),
                 &args.exclude,
@@ -319,8 +316,7 @@ fn run_integration_test(member: &WorkspaceMember, args: &TestCmdArgs) -> Result<
     push_cargo_optional_args(&mut cmd_args, args);
     push_test_harness_args(&mut cmd_args, args);
 
-    run_process_for_package(
-        "cargo",
+    run_cargo_for_package(
         &member.name,
         &cmd_args.iter().map(String::as_str).collect::<Vec<_>>(),
         args.miri.and_then(MiriMode::envs),

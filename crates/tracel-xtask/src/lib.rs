@@ -186,6 +186,8 @@ pub mod prelude {
         feature = "utils-aws-regions"
     ))]
     pub use crate::utils::aws;
+    #[cfg(feature = "utils-process")]
+    pub use crate::utils::build;
     #[cfg(feature = "utils-helpers")]
     pub use crate::utils::build_helpers;
     #[cfg(feature = "utils-cargo")]

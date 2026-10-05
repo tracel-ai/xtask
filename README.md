@@ -25,6 +25,7 @@
     - [Manually](#manually)
   - [Bootstrap main.rs](#bootstrap-mainrs)
   - [Feature selection](#feature-selection)
+  - [Native Bazel builds in v6](#native-bazel-builds-in-v6)
   - [Migrating from v4 to v5](#migrating-from-v4-to-v5)
 - [Conventions](#conventions)
   - [Repository structure](#repository-structure)
@@ -96,11 +97,12 @@ cargo install tracel-xtask-cli
 
 #### Persistent xtask build cache
 
-The installed CLI compiles and runs the repository-local xtask with Cargo's release profile. It
-always keeps that build in a repository- and toolchain-specific Cargo target directory under
+By default, the installed CLI compiles and runs the repository-local xtask with Cargo's release profile. It
+keeps that build in a repository- and toolchain-specific Cargo target directory under
 `~/.cache/xtask/targets/v1/<clone-parent>/<repository>/[<workspace>/]<xtask-package>/<toolchain>`,
 outside the repository's `target` directory. Cargo still rebuilds the xtask when its inputs change,
 but an ordinary project `cargo clean` does not remove the cached build.
+The explicit [Bazel feature](#native-bazel-builds-in-v6) selects native compilation and a shared artifact cache.
 
 The release profile keeps each persistent build compact by avoiding the dev profile's incremental
 artifact cache. After upgrading from a CLI version that used the dev profile, the first invocation
@@ -169,7 +171,7 @@ In the `xtask/Cargo.toml` file, add the following under `[dependencies]`:
 ```toml
 [dependencies]
 strum = { version = "0.27.1", features = ["derive"] }
-tracel-xtask = { version = "5", features = ["build", "check", "fix", "test"] }
+tracel-xtask = { version = "6", features = ["build", "check", "fix", "test"] }
 ```
 
 5. **Build the workspace:**
@@ -178,7 +180,7 @@ tracel-xtask = { version = "5", features = ["build", "check", "fix", "test"] }
 cargo build
 ```
 
-Your workspace is now set up with a minimal `xtask` binary crate that depends on `tracel-xtask` version 5.x.
+Your workspace is now set up with a minimal `xtask` binary crate that depends on `tracel-xtask` version 6.x.
 Only the four selected base commands and the dependencies they need are compiled.
 
 ### Bootstrap main.rs
@@ -257,6 +259,83 @@ Command modules, argument types, and optional prelude exports are also feature-g
 when extending that base command or importing it directly. For example, extending `BuildCmdArgs` requires `build`.
 Custom-only command enums are supported without enabling any base command, and custom commands can opt into just the
 utilities they need through the `utils-*` features.
+
+### Native Bazel builds in v6
+
+The `bazel` Cargo feature selects native Bazel compilation. Existing command features, `all`, and
+`utils-all` continue using Cargo unless `bazel` is explicitly enabled. Existing commands and custom
+subprocess helpers keep their interfaces.
+
+```toml
+[dependencies]
+tracel-xtask = { version = "6", features = ["build", "compile", "check", "test", "bazel"] }
+```
+
+The installed `xtask` CLI detects this feature before compiling the repository's xtask binary.
+It also uses Bazel for that bootstrap build. A `cargo xtask` alias still compiles the xtask binary
+with Cargo, then uses Bazel for supported commands. Mixed monorepos choose the backend independently
+for each xtask package. Setting `XTASK_BUILD_BACKEND=cargo` selects the Cargo path for the complete
+invocation.
+
+```bash
+xtask build
+xtask test unit
+XTASK_BUILD_BACKEND=cargo xtask build
+xtask +cache status
+xtask +cache doctor
+xtask +cache prune
+xtask +cache clear
+```
+
+Bazel builds individual Rust targets, including libraries, binaries, build scripts, examples, and
+test binaries. Unit and integration tests run whenever requested; their compilation is cached.
+Documentation, Miri, coverage, formatting, dependency tools, and other specialized workflows continue
+using Cargo. Unsupported build inputs produce an actionable error; they never silently retry with
+different build semantics. Generic `utils::process` helpers always execute the program requested by
+the caller. Compilation helpers and the new `utils::build` API select the configured backend.
+
+On Linux and macOS (x86_64 and arm64), the first Bazel invocation provisions a pinned executable and
+verifies its published SHA-256 digest. Set `XTASK_BAZEL` to a preinstalled executable of the managed
+version when working offline. Cargo manifests and lockfiles remain the dependency source; generated
+Bazel files live outside the checkout.
+
+The default cache is shared across repositories at `~/.cache/xtask/bazel/cache/v1`, with a 10 GiB
+budget. Each checkout has separate mutable Bazel state under `~/.cache/xtask/bazel/workspaces`.
+Bazel-built xtask executables use `~/.cache/xtask/targets/bazel-v1`, preserving existing Cargo caches
+under `targets/v1`. Native cleaning removes the selected workspace's mutable outputs and keeps shared
+cached artifacts; package, profile, and target restrictions on native clean require the Cargo override.
+`+cache clear` explicitly clears the shared cache. `XTASK_CACHE_HOME` overrides the xtask cache root
+for isolated CI or testing.
+
+No configuration is necessary for local read/write caching. Put optional settings in `xtask.toml`
+at the repository root or Cargo workspace root. Workspace settings override repository settings;
+relative paths are resolved beside the file that declares them. A workspace remote-cache block
+replaces the entire inherited block, including its credential references.
+
+```toml
+[bazel.cache]
+mode = "local"
+max_bytes = 10737418240
+```
+
+Remote caching keeps the local read/write cache active and uses Bazel's native HTTPS or gRPC-over-TLS
+protocol. Remote access defaults to read-only:
+
+```toml
+[bazel.cache]
+mode = "remote"
+
+[bazel.cache.remote]
+url = "grpcs://cache.example.com"
+access = "read-only"
+credential_helper = "/absolute/path/to/cache-credentials"
+```
+
+Authorized developers and CI can set `access = "read-write"` with a credential helper or mTLS client
+certificate and key. Credentials must be managed outside tracked configuration. The server must
+enforce upload permissions; changing a client setting grants no authorization. See
+[Bazel deployment and benchmarking](docs/bazel.md) for setup, declared build inputs, and performance
+validation. Remote execution is not part of v6.
 
 ### Migrating from v4 to v5
 

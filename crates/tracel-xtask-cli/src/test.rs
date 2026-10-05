@@ -163,6 +163,78 @@ fn clean_invocation_is_detected_as_a_wrapper_special_command() {
 }
 
 #[test]
+fn finds_selected_xtask_manifest_without_resolving_other_packages() {
+    let repository = tempfile::tempdir().unwrap();
+    create_test_workspace(repository.path(), "xtask-custom");
+    assert_eq!(
+        find_package_manifest(repository.path(), "xtask-custom").unwrap(),
+        repository.path().join("xtask/Cargo.toml")
+    );
+    assert!(find_package_manifest(repository.path(), "xtask-missing").is_err());
+}
+
+#[test]
+fn finds_root_package_manifest() {
+    let repository = tempfile::tempdir().unwrap();
+    fs::write(
+        repository.path().join("Cargo.toml"),
+        "[package]\nname = \"xtask\"\nversion = \"0.1.0\"\n[workspace]\nmembers = []\n",
+    )
+    .unwrap();
+    assert_eq!(
+        find_package_manifest(repository.path(), "xtask").unwrap(),
+        repository.path().join("Cargo.toml")
+    );
+}
+
+#[test]
+fn cargo_only_workspace_does_not_need_metadata_or_bazel_config() {
+    let repository = tempfile::tempdir().unwrap();
+    create_test_workspace(repository.path(), "xtask");
+    // The fixture intentionally has an unresolved dependency path. Legacy
+    // detection must not invoke Cargo metadata or read Bazel configuration.
+    fs::write(
+        repository.path().join("xtask.toml"),
+        "this is not valid TOML",
+    )
+    .unwrap();
+    let mut ws = workspace("root");
+    ws.git_root = repository.path().to_owned();
+    ws.path = repository.path().to_owned();
+    assert!(!workspace_uses_bazel(&ws).unwrap());
+}
+
+#[test]
+fn bootstrap_preserves_specialized_cargo_compilation() {
+    assert!(bootstrap_uses_bazel(true, |_| None).unwrap());
+    for (key, value) in [
+        ("XTASK_BUILD_BACKEND", "cargo"),
+        ("RUSTFLAGS", "-Cinstrument-coverage"),
+        ("CARGO_ENCODED_RUSTFLAGS", "-Zsanitizer=address"),
+        ("LLVM_PROFILE_FILE", "output.profraw"),
+    ] {
+        assert!(
+            !bootstrap_uses_bazel(true, |name| { (name == key).then(|| value.to_owned()) })
+                .unwrap()
+        );
+    }
+    assert!(!bootstrap_uses_bazel(false, |_| Some("invalid".into())).unwrap());
+    assert!(
+        bootstrap_uses_bazel(true, |name| {
+            (name == "XTASK_BUILD_BACKEND").then(|| "invalid".into())
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn cache_management_rejects_missing_or_unknown_operation() {
+    assert!(run_cache_command(&[]).is_err());
+    assert!(run_cache_command(&["unknown".into()]).is_err());
+    assert!(run_cache_command(&["clear".into(), "extra".into()]).is_err());
+}
+
+#[test]
 fn skill_invocation_must_be_the_first_argument() {
     assert!(!is_skill_invocation(&[
         OsString::from("check"),
