@@ -79,7 +79,7 @@ launch cost. No-flag legacy Cargo launch remains a single `cargo run`.
 
 ## Set up a consumer
 
-Use Rust 1.88 or later. Install the standalone CLI for framework v6:
+Use Rust 1.89 or later to build the framework. Install the standalone CLI for framework v6:
 
 ```sh
 cargo install tracel-xtask-cli --version 1.3.0 --locked
