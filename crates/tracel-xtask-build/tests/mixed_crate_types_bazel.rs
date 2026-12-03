@@ -115,9 +115,10 @@ fn exercise(root: &Path) {
         },
     ] {
         assert!(
-            outputs.iter().any(|name| Path::new(name.as_str().unwrap())
-                .extension()
-                .is_some_and(|ext| ext == extension)),
+            outputs.iter().any(|name| {
+                let path = Path::new(name.as_str().unwrap());
+                path.extension().is_some_and(|ext| ext == extension) && path.is_file()
+            }),
             "Cargo output {extension} missing: {outputs:?}"
         );
     }
