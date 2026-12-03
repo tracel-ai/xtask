@@ -1,10 +1,10 @@
 use anyhow::Ok;
 use strum::IntoEnumIterator;
 use tracel_xtask_utils::{
+    build::{run_cargo_for_package, run_cargo_for_workspace},
     endgroup,
     environment::Environment,
     group,
-    process::{run_process_for_package, run_process_for_workspace},
     workspace::{WorkspaceMemberType, get_workspace_members},
 };
 
@@ -34,8 +34,7 @@ pub(crate) fn run_compile(
     match target {
         Target::Workspace => {
             group!("Compile Workspace");
-            run_process_for_workspace(
-                "cargo",
+            run_cargo_for_workspace(
                 &["check", "--workspace"],
                 None,
                 excluded,
@@ -56,8 +55,7 @@ pub(crate) fn run_compile(
 
             for member in members {
                 group!("Compile: {}", member.name);
-                run_process_for_package(
-                    "cargo",
+                run_cargo_for_package(
                     &member.name,
                     &["check", "-p", &member.name],
                     None,

@@ -1,3 +1,5 @@
+pub mod backend_mode;
+
 #[cfg(any(
     feature = "aws",
     feature = "aws-asg-instance-picker",
@@ -13,6 +15,9 @@ pub mod aws;
 
 #[cfg(feature = "cargo")]
 pub mod cargo;
+
+#[cfg(feature = "process")]
+pub mod build;
 
 #[cfg(feature = "cleanup")]
 pub mod cleanup;

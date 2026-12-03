@@ -1,6 +1,7 @@
 use anyhow::Ok;
 use strum::IntoEnumIterator;
 use tracel_xtask_utils::{
+    build::{run_cargo_for_package, run_cargo_for_workspace},
     cargo::ensure_cargo_crate_is_installed,
     endgroup,
     environment::Environment,
@@ -158,8 +159,7 @@ fn run_lint(
 
             cmd_args.extend(&["--", "--deny", "warnings"]);
 
-            run_process_for_workspace(
-                "cargo",
+            run_cargo_for_workspace(
                 &cmd_args,
                 None,
                 &[],
@@ -195,8 +195,7 @@ fn run_lint(
 
                 cmd_args.extend(&["--", "--deny", "warnings"]);
 
-                run_process_for_package(
-                    "cargo",
+                run_cargo_for_package(
                     &member.name,
                     &cmd_args,
                     None,

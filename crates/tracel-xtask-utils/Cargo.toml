@@ -8,7 +8,7 @@ license.workspace = true
 name = "tracel-xtask-utils"
 readme.workspace = true
 repository = "https://github.com/tracel-ai/xtask/tree/main/crates/tracel-xtask-utils"
-rust-version = "1.85"
+rust-version = "1.88"
 version.workspace = true
 
 [features]
@@ -64,6 +64,7 @@ aws-instance-logs = ["aws-cli", "dep:serde"]
 aws-instance-system-log = ["aws-cli", "dep:serde"]
 aws-naming = ["aws-regions", "environment"]
 aws-regions = ["dep:strum"]
+bazel = ["dep:tracel-xtask-build", "process"]
 cargo = ["process"]
 clap = ["dep:clap"]
 cleanup = ["logging", "dep:ctrlc"]
@@ -128,9 +129,11 @@ serde_json = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
+tracel-xtask-build = { path = "../tracel-xtask-build", version = "=6.0.0", optional = true }
 ureq = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }
 
 [dev-dependencies]
 rstest = { workspace = true }
 serial_test = { workspace = true }
+tempfile = { workspace = true }

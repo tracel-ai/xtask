@@ -624,15 +624,13 @@ pub fn ecr_compute_next_numeric_tag(repository: &str, region: &str) -> anyhow::R
         serde_json::from_str(&json).context("parsing describe-images output")?;
     let mut max_seen: u64 = 0;
     if let serde_json::Value::Array(tags) = v {
-        for t in tags {
-            if let Some(s) = t.as_str() {
-                if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
-                    if let Ok(n) = s.parse::<u64>() {
-                        if n > max_seen {
-                            max_seen = n;
-                        }
-                    }
-                }
+        for tag in tags {
+            if let Some(tag) = tag.as_str()
+                && !tag.is_empty()
+                && tag.chars().all(|c| c.is_ascii_digit())
+                && let Ok(number) = tag.parse::<u64>()
+            {
+                max_seen = max_seen.max(number);
             }
         }
     }

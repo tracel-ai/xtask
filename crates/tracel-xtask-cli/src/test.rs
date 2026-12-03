@@ -163,6 +163,275 @@ fn clean_invocation_is_detected_as_a_wrapper_special_command() {
 }
 
 #[test]
+fn finds_selected_xtask_manifest_without_resolving_other_packages() {
+    let repository = tempfile::tempdir().unwrap();
+    create_test_workspace(repository.path(), "xtask-custom");
+    assert_eq!(
+        find_package_manifest(repository.path(), "xtask-custom").unwrap(),
+        repository.path().join("xtask/Cargo.toml")
+    );
+    assert!(find_package_manifest(repository.path(), "xtask-missing").is_err());
+}
+
+#[test]
+fn finds_root_package_manifest() {
+    let repository = tempfile::tempdir().unwrap();
+    fs::write(
+        repository.path().join("Cargo.toml"),
+        "[package]\nname = \"xtask\"\nversion = \"0.1.0\"\n[workspace]\nmembers = []\n",
+    )
+    .unwrap();
+    assert_eq!(
+        find_package_manifest(repository.path(), "xtask").unwrap(),
+        repository.path().join("Cargo.toml")
+    );
+}
+
+#[test]
+fn cargo_only_workspace_does_not_need_metadata_or_bazel_config() {
+    let repository = tempfile::tempdir().unwrap();
+    create_test_workspace(repository.path(), "xtask");
+    // The fixture intentionally has an unresolved dependency path. Legacy
+    // detection must not invoke Cargo metadata or read Bazel configuration.
+    fs::write(
+        repository.path().join("xtask.toml"),
+        "this is not valid TOML",
+    )
+    .unwrap();
+    let mut ws = workspace("root");
+    ws.git_root = repository.path().to_owned();
+    ws.path = repository.path().to_owned();
+    assert_eq!(workspace_backend(&ws, None).unwrap().0, BackendMode::Cargo);
+}
+
+#[test]
+fn bootstrap_preserves_specialized_cargo_compilation() {
+    assert_eq!(
+        bootstrap_mode(true, None, None, |_| None).unwrap(),
+        BackendMode::Bazel
+    );
+    for (key, value) in [
+        ("XTASK_BUILD_BACKEND", "cargo"),
+        ("RUSTFLAGS", "-Cinstrument-coverage"),
+        ("CARGO_ENCODED_RUSTFLAGS", "-Zsanitizer=address"),
+        ("LLVM_PROFILE_FILE", "output.profraw"),
+    ] {
+        assert_eq!(
+            bootstrap_mode(true, None, None, |name| {
+                (name == key).then(|| value.to_owned())
+            })
+            .unwrap(),
+            BackendMode::Cargo
+        );
+    }
+    assert_eq!(
+        bootstrap_mode(false, None, None, |_| Some("invalid".into())).unwrap(),
+        BackendMode::Cargo
+    );
+    assert!(
+        bootstrap_mode(true, None, None, |name| {
+            (name == "XTASK_BUILD_BACKEND").then(|| "invalid".into())
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn extracts_global_backend_flags_before_or_after_task_and_selectors() {
+    for input in [
+        ["--auto", ":backend", "build"],
+        [":backend", "--auto", "build"],
+        [":backend", "build", "--auto"],
+    ] {
+        let mut args = input.map(OsString::from).to_vec();
+        assert_eq!(
+            args::take_backend_mode(&mut args).unwrap(),
+            Some(BackendMode::Auto)
+        );
+        assert_eq!(args, [OsString::from(":backend"), OsString::from("build")]);
+    }
+    for (flag, mode) in [
+        ("--cargo", BackendMode::Cargo),
+        ("--bazel", BackendMode::Bazel),
+    ] {
+        let mut args = vec![OsString::from(flag), OsString::from("build")];
+        assert_eq!(args::take_backend_mode(&mut args).unwrap(), Some(mode));
+        assert_eq!(args, [OsString::from("build")]);
+    }
+}
+
+#[test]
+fn backend_flags_honor_delimiter_and_preserve_forwarded_arguments() {
+    let mut args = ["test", "--cargo", "--", "--bazel", "--auto"]
+        .map(OsString::from)
+        .to_vec();
+    assert_eq!(
+        args::take_backend_mode(&mut args).unwrap(),
+        Some(BackendMode::Cargo)
+    );
+    assert_eq!(
+        args,
+        ["test", "--", "--bazel", "--auto"].map(OsString::from)
+    );
+    let mut args = ["--", "--bazel"].map(OsString::from).to_vec();
+    assert_eq!(args::take_backend_mode(&mut args).unwrap(), None);
+    assert_eq!(args, ["--", "--bazel"].map(OsString::from));
+}
+
+#[test]
+fn backend_flags_reject_conflicts_and_allow_repeated_same_mode() {
+    for flags in [
+        ["--cargo", "--bazel"],
+        ["--bazel", "--auto"],
+        ["--auto", "--cargo"],
+    ] {
+        let mut args = flags.map(OsString::from).to_vec();
+        assert!(
+            args::take_backend_mode(&mut args)
+                .unwrap_err()
+                .contains("mutually exclusive")
+        );
+    }
+    let mut args = ["--auto", "build", "--auto"].map(OsString::from).to_vec();
+    assert_eq!(
+        args::take_backend_mode(&mut args).unwrap(),
+        Some(BackendMode::Auto)
+    );
+    assert_eq!(args, [OsString::from("build")]);
+}
+
+#[test]
+fn backend_flag_can_precede_toolchain_modifier() {
+    let mut args = ["--cargo", "+n", ":backend", "check"]
+        .map(OsString::from)
+        .to_vec();
+    assert_eq!(
+        args::take_backend_mode(&mut args).unwrap(),
+        Some(BackendMode::Cargo)
+    );
+    assert_eq!(
+        take_toolchain_override(&mut args),
+        Some(ToolchainOverride::Nightly)
+    );
+    assert_eq!(args::take_subrepo_selectors(&mut args), ["backend"]);
+    assert_eq!(args, [OsString::from("check")]);
+}
+
+#[test]
+fn bootstrap_respects_feature_gate_and_mode_precedence() {
+    for mode in [BackendMode::Bazel, BackendMode::Auto] {
+        assert!(
+            bootstrap_mode(false, Some(mode), None, |_| None)
+                .unwrap_err()
+                .contains("Cargo feature")
+        );
+    }
+    assert_eq!(
+        bootstrap_mode(false, Some(BackendMode::Cargo), None, |_| None).unwrap(),
+        BackendMode::Cargo
+    );
+    assert_eq!(
+        bootstrap_mode(
+            true,
+            Some(BackendMode::Cargo),
+            Some(BackendMode::Bazel),
+            |_| Some("invalid".into())
+        )
+        .unwrap(),
+        BackendMode::Cargo
+    );
+    assert_eq!(
+        bootstrap_mode(true, None, Some(BackendMode::Auto), |_| None).unwrap(),
+        BackendMode::Auto
+    );
+    assert_eq!(
+        bootstrap_mode(true, None, Some(BackendMode::Cargo), |name| {
+            (name == "XTASK_BUILD_BACKEND").then(|| "bazel".into())
+        })
+        .unwrap(),
+        BackendMode::Bazel
+    );
+}
+
+#[test]
+fn explicit_bazel_does_not_silently_use_cargo_for_instrumentation() {
+    let environment = |name: &str| (name == "RUSTFLAGS").then(|| "-Cinstrument-coverage".into());
+    assert!(bootstrap_mode(true, Some(BackendMode::Bazel), None, environment).is_err());
+    assert_eq!(
+        bootstrap_mode(true, Some(BackendMode::Auto), None, environment).unwrap(),
+        BackendMode::Cargo
+    );
+}
+
+#[test]
+fn cargo_escape_hatch_does_not_read_invalid_config_or_manifest() {
+    let repository = tempfile::tempdir().unwrap();
+    fs::write(repository.path().join("xtask.toml"), "invalid config").unwrap();
+    let mut ws = workspace("root");
+    ws.git_root = repository.path().to_owned();
+    ws.path = repository.path().to_owned();
+    assert_eq!(
+        workspace_backend(&ws, Some(BackendMode::Cargo)).unwrap().0,
+        BackendMode::Cargo
+    );
+}
+
+#[test]
+fn requested_auto_is_forwarded_without_forcing_the_bootstrap_result() {
+    let mut command = Command::new("xtask");
+    command.env("XTASK_BUILD_BACKEND", "bazel");
+    apply_backend_env(&mut command, Some(BackendMode::Auto));
+    assert_eq!(
+        command
+            .get_envs()
+            .find(|(name, _)| *name == "XTASK_BUILD_BACKEND")
+            .unwrap()
+            .1,
+        Some(OsStr::new("auto"))
+    );
+    assert_eq!(
+        command
+            .get_envs()
+            .find(|(name, _)| *name == "XTASK_BUILD_BACKEND_CLI")
+            .unwrap()
+            .1,
+        Some(OsStr::new("auto"))
+    );
+    let mut inherited = Command::new("xtask");
+    apply_backend_env(&mut inherited, None);
+    assert!(inherited.get_envs().next().is_none());
+}
+
+#[test]
+fn cargo_artifact_uses_reported_executable_and_matching_binary() {
+    let binary = serde_json::json!({
+        "reason": "compiler-artifact",
+        "target": { "name": "xtask-custom", "kind": ["bin"] },
+        "executable": "/external/custom-target/aarch64/release/xtask-custom",
+    });
+    assert_eq!(
+        cargo_binary_artifact(&binary, "xtask-custom"),
+        Some(PathBuf::from(
+            "/external/custom-target/aarch64/release/xtask-custom"
+        ))
+    );
+    assert_eq!(cargo_binary_artifact(&binary, "other"), None);
+    let mut library = binary.clone();
+    library["target"]["kind"] = serde_json::json!(["lib"]);
+    assert_eq!(cargo_binary_artifact(&library, "xtask-custom"), None);
+    let mut pending = binary;
+    pending["executable"] = serde_json::Value::Null;
+    assert_eq!(cargo_binary_artifact(&pending, "xtask-custom"), None);
+}
+
+#[test]
+fn cache_management_rejects_missing_or_unknown_operation() {
+    assert!(run_cache_command(&[]).is_err());
+    assert!(run_cache_command(&["unknown".into()]).is_err());
+    assert!(run_cache_command(&["clear".into(), "extra".into()]).is_err());
+}
+
+#[test]
 fn skill_invocation_must_be_the_first_argument() {
     assert!(!is_skill_invocation(&[
         OsString::from("check"),
@@ -377,14 +646,19 @@ fn skill_text_contains_agent_operating_cues() {
     let text = skill::text();
 
     assert!(text.contains("Tracel xtask agent skill"));
-    assert!(text.contains("xtask [+nightly|+n] [:<subrepo> ...|:all] [<xtask args...>]"));
-    assert!(text.contains("xtask [+nightly|+n] +clean"));
+    assert!(text.contains(
+        "xtask [+nightly|+n] [--cargo|--bazel|--auto] [:<subrepo> ...|:all] [<xtask args...>]"
+    ));
+    assert!(text.contains("xtask [+nightly|+n] [--cargo|--bazel|--auto] +clean"));
     assert!(text.contains("Wrapper modifiers and special commands"));
-    assert!(text.contains("`+clean` runs `cargo clean --target-dir <persistent-target>`"));
+    assert!(text.contains("`+clean` cleans outputs for the selected backend."));
+    assert!(text.contains("`cargo clean --target-dir <persistent-target>`"));
     assert!(text.contains("accepts neither additional"));
     assert!(text.contains("arguments nor subrepo selectors"));
     assert!(text.contains("Persistent xtask cache"));
-    assert!(text.contains("Repository-local xtasks always compile into an external Cargo target"));
+    assert!(text.contains(
+        "When using Cargo, repository-local xtasks compile into an external target directory."
+    ));
     assert!(text.contains("Cargo's release profile"));
     assert!(text.contains("<clone-parent>/<repository>"));
     assert!(text.contains("/src/github/tracel/xtask"));

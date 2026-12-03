@@ -2,7 +2,7 @@ use std::{collections::HashMap, path::Path};
 
 use anyhow::Ok;
 
-use crate::{endgroup, group, process::run_process};
+use crate::{build::run_cargo, endgroup, group, process::run_process};
 
 /// Allow to build additional crates outside the common build commands
 pub fn custom_crates_build(
@@ -18,8 +18,7 @@ pub fn custom_crates_build(
         group!("Custom Build: {} ({})", *c, group_msg);
         let mut args = base_args.clone();
         args.extend(vec!["-p", *c]);
-        run_process(
-            "cargo",
+        run_cargo(
             &args,
             envs.clone(),
             path,
@@ -44,8 +43,7 @@ pub fn custom_crates_check(
         group!("Custom Check: {} ({})", *c, group_msg);
         let mut args = base_args.clone();
         args.extend(vec!["-p", *c]);
-        run_process(
-            "cargo",
+        run_cargo(
             &args,
             envs.clone(),
             path,
@@ -70,8 +68,7 @@ pub fn custom_crates_tests(
         group!("Custom Tests: {} ({})", *c, group_msg);
         let mut args = base_args.clone();
         args.extend(vec!["-p", *c]);
-        run_process(
-            "cargo",
+        run_cargo(
             &args,
             envs.clone(),
             path,

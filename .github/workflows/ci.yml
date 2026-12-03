@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request: {}
+  workflow_dispatch: {}
 
 jobs:
   checks:
@@ -44,4 +45,36 @@ jobs:
       # --------------------------------------------------------------------------------
       - name: Documentation Tests
         run: xtask doc tests
+
+  msrv:
+    name: Published crates on Rust 1.88
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust 1.88
+        run: rustup toolchain install 1.88.0 --profile minimal
+      - name: Check the five published crates with default features
+        run: >-
+          cargo +1.88.0 check --locked
+          -p tracel-xtask-build -p tracel-xtask-macros -p tracel-xtask-utils
+          -p tracel-xtask -p tracel-xtask-cli
+      - name: Check Bazel-enabled consumer commands
+        run: >-
+          cargo +1.88.0 check --locked -p xtask-feature-tests --no-default-features
+          --features bazel,build,compile,check,test,clean,validate
+      - name: Check all published features
+        run: >-
+          cargo +1.88.0 check --locked --all-features
+          -p tracel-xtask-build -p tracel-xtask-macros -p tracel-xtask-utils
+          -p tracel-xtask -p tracel-xtask-cli
+
+  windows-cargo:
+    name: Windows Cargo compatibility
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the CLI and Cargo consumer commands
+        run: >-
+          cargo +stable check --locked -p tracel-xtask-cli -p xtask-feature-tests
+          --no-default-features --features build,compile,check,test,clean,validate
 

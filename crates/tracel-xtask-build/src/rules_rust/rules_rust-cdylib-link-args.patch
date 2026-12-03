@@ -1,0 +1,265 @@
+diff --git a/cargo/private/cargo_build_script_runner/lib.rs b/cargo/private/cargo_build_script_runner/lib.rs
+--- a/cargo/private/cargo_build_script_runner/lib.rs
++++ b/cargo/private/cargo_build_script_runner/lib.rs
+@@ -43,6 +43,8 @@
+     Flags(String),
+     /// cargo::rustc-link-arg
+     LinkArg(String),
++    /// cargo::rustc-link-arg-cdylib (and the legacy rustc-cdylib-link-arg alias)
++    CdylibLinkArg(String),
+     /// cargo::rustc-env
+     Env(String),
+     /// cargo::VAR=VALUE
+@@ -75,6 +77,9 @@
+             "rustc-check-cfg" => Some(BuildScriptOutput::CheckCfg(param)),
+             "rustc-flags" => Some(BuildScriptOutput::Flags(param)),
+             "rustc-link-arg" => Some(BuildScriptOutput::LinkArg(param)),
++            "rustc-link-arg-cdylib" | "rustc-cdylib-link-arg" => {
++                Some(BuildScriptOutput::CdylibLinkArg(param))
++            }
+             "rustc-env" => Some(BuildScriptOutput::Env(param)),
+             "rerun-if-changed" | "rerun-if-env-changed" =>
+             // Ignored because Bazel will re-run if those change all the time.
+@@ -101,8 +106,7 @@
+                     Some(BuildScriptOutput::DepEnv(format!("METADATA={}", param)))
+                 }
+             }
+-            "rustc-cdylib-link-arg" | "rustc-link-arg-bin" | "rustc-link-arg-bins" => {
+-                // cargo::rustc-cdylib-link-arg=FLAG — Passes custom flags to a linker for cdylib crates.
++            "rustc-link-arg-bin" | "rustc-link-arg-bins" => {
+                 // cargo::rustc-link-arg-bin=BIN=FLAG – Passes custom flags to a linker for the binary BIN.
+                 // cargo::rustc-link-arg-bins=FLAG – Passes custom flags to a linker for binaries.
+                 eprint!(
+@@ -243,6 +247,25 @@
+                 out_dir,
+             ),
+         }
++    }
++
++    /// Return the owning cdylib's compile flags, retaining the order of generic
++    /// and cdylib-only linker arguments. Other crate types use outputs_to_flags.
++    pub fn outputs_to_cdylib_flags(
++        outputs: &[BuildScriptOutput],
++        exec_root: &str,
++        out_dir: &str,
++    ) -> String {
++        let outputs: Vec<_> = outputs
++            .iter()
++            .map(|output| match output {
++                BuildScriptOutput::CdylibLinkArg(value) => BuildScriptOutput::LinkArg(
++                    Self::redact_flags(value, exec_root, out_dir),
++                ),
++                other => other.clone(),
++            })
++            .collect();
++        Self::outputs_to_flags(&outputs, exec_root, out_dir).compile_flags
+     }
+ 
+     fn redact_exec_root(value: &str, exec_root: &str) -> String {
+@@ -437,6 +460,25 @@
+         );
+         assert!(BuildScriptOutput::outputs_to_dep_env(&outputs, "unused", "/unused").is_empty());
+         assert!(BuildScriptOutput::outputs_to_env(&outputs, "/unused", "").is_empty());
++    }
++
++    #[test]
++    fn cdylib_link_args_are_scoped_and_ordered() {
++        let lines = "cargo:rustc-link-arg=first\ncargo::rustc-link-arg-cdylib=/exec/out/export list\ncargo:rustc-cdylib-link-arg=legacy\ncargo::rustc-cfg=enabled\ncargo::rustc-link-arg=last\n";
++        let outputs = BuildScriptOutput::outputs_from_reader(
++            BufReader::new(Cursor::new(lines)),
++            false,
++        );
++        assert_eq!(
++            BuildScriptOutput::outputs_to_flags(&outputs, "/exec", "out").compile_flags,
++            "-Clink-arg=first\n--cfg=enabled\n-Clink-arg=last",
++        );
++        assert_eq!(
++            BuildScriptOutput::outputs_to_cdylib_flags(&outputs, "/exec", "out"),
++            "-Clink-arg=first\n-Clink-arg=${pwd}/${out}/export list\n-Clink-arg=legacy\n--cfg=enabled\n-Clink-arg=last",
++        );
++        assert!(BuildScriptOutput::outputs_to_dep_env(&outputs, "unused", "/exec").is_empty());
++        assert!(BuildScriptOutput::outputs_to_env(&outputs, "/exec", "out").is_empty());
+     }
+ 
+     #[test]
+diff --git a/cargo/private/cargo_build_script_runner/bin.rs b/cargo/private/cargo_build_script_runner/bin.rs
+--- a/cargo/private/cargo_build_script_runner/bin.rs
++++ b/cargo/private/cargo_build_script_runner/bin.rs
+@@ -79,6 +79,7 @@
+         out_dir,
+         env_file,
+         compile_flags_file,
++        cdylib_flags_file,
+         link_flags_file,
+         link_search_paths_file,
+         output_dep_env_path,
+@@ -266,6 +267,16 @@
+         &exec_root.to_string_lossy(),
+         &out_dir,
+     );
++
++    if let Some(path) = &cdylib_flags_file {
++        let flags = BuildScriptOutput::outputs_to_cdylib_flags(
++            &buildrs_outputs,
++            &exec_root.to_string_lossy(),
++            &out_dir,
++        );
++        write(path, flags.as_bytes())
++            .unwrap_or_else(|e| panic!("Unable to write file {:?}: {:#?}", path, e));
++    }
+ 
+     write(&compile_flags_file, compile_flags.as_bytes())
+         .unwrap_or_else(|e| panic!("Unable to write file {:?}: {:#?}", compile_flags_file, e));
+@@ -437,6 +448,7 @@
+     out_dir: String,
+     env_file: String,
+     compile_flags_file: String,
++    cdylib_flags_file: Option<String>,
+     link_flags_file: String,
+     link_search_paths_file: String,
+     output_dep_env_path: String,
+@@ -458,6 +470,7 @@
+             Err("Argument `env_file` not provided".to_owned());
+         let mut compile_flags_file: Result<String, String> =
+             Err("Argument `compile_flags_file` not provided".to_owned());
++        let mut cdylib_flags_file = None;
+         let mut link_flags_file: Result<String, String> =
+             Err("Argument `link_flags_file` not provided".to_owned());
+         let mut link_search_paths_file: Result<String, String> =
+@@ -482,6 +495,8 @@
+                 env_file = Ok(arg.split_off("--env_out=".len()));
+             } else if arg.starts_with("--flags_out=") {
+                 compile_flags_file = Ok(arg.split_off("--flags_out=".len()));
++            } else if arg.starts_with("--cdylib_flags=") {
++                cdylib_flags_file = Some(arg.split_off("--cdylib_flags=".len()));
+             } else if arg.starts_with("--link_flags=") {
+                 link_flags_file = Ok(arg.split_off("--link_flags=".len()));
+             } else if arg.starts_with("--link_search_paths=") {
+@@ -509,6 +524,7 @@
+             out_dir: out_dir.unwrap(),
+             env_file: env_file.unwrap(),
+             compile_flags_file: compile_flags_file.unwrap(),
++            cdylib_flags_file,
+             link_flags_file: link_flags_file.unwrap(),
+             link_search_paths_file: link_search_paths_file.unwrap(),
+             output_dep_env_path: output_dep_env_path.unwrap(),
+diff --git a/cargo/private/cargo_build_script.bzl b/cargo/private/cargo_build_script.bzl
+--- a/cargo/private/cargo_build_script.bzl
++++ b/cargo/private/cargo_build_script.bzl
+@@ -411,6 +411,7 @@
+     env_out = ctx.actions.declare_file(ctx.label.name + ".env")
+     dep_env_out = ctx.actions.declare_file(ctx.label.name + ".depenv")
+     flags_out = ctx.actions.declare_file(ctx.label.name + ".flags")
++    cdylib_flags = ctx.actions.declare_file(ctx.label.name + ".cdylibflags")
+     link_flags = ctx.actions.declare_file(ctx.label.name + ".linkflags")
+     link_search_paths = ctx.actions.declare_file(ctx.label.name + ".linksearchpaths")  # rustc-link-search, propagated from transitive dependencies
+     compilation_mode_opt_level = get_compilation_mode_opts(ctx, toolchain).opt_level
+@@ -633,6 +634,7 @@
+     args.add_all([out_dir], format_each = "--out_dir=%s", expand_directories = False)
+     args.add(env_out, format = "--env_out=%s")
+     args.add(flags_out, format = "--flags_out=%s")
++    args.add(cdylib_flags, format = "--cdylib_flags=%s")
+     args.add(link_flags, format = "--link_flags=%s")
+     args.add(link_search_paths, format = "--link_search_paths=%s")
+     args.add(dep_env_out, format = "--dep_env_out=%s")
+@@ -707,6 +709,7 @@
+             out_dir,
+             env_out,
+             flags_out,
++            cdylib_flags,
+             link_flags,
+             link_search_paths,
+             dep_env_out,
+@@ -734,6 +737,7 @@
+             rustc_env = env_out,
+             dep_env = dep_env_out,
+             flags = flags_out,
++            cdylib_flags = cdylib_flags,
+             linker_flags = link_flags,
+             link_search_paths = link_search_paths,
+             compile_data = depset([runfiles_dir] + extra_output, transitive = script_data),
+diff --git a/rust/private/providers.bzl b/rust/private/providers.bzl
+--- a/rust/private/providers.bzl
++++ b/rust/private/providers.bzl
+@@ -84,6 +84,7 @@
+         "compile_data": "Depset[File]: Compile data provided by the build script that was not copied into `out_dir`.",
+         "dep_env": "Optional[File]: extra build script environment variables to be set to direct dependencies.",
+         "flags": "Optional[File]: file containing additional flags to pass to rustc",
++        "cdylib_flags": "Optional[File]: replacement flags for the owning cdylib, including scoped linker arguments",
+         "link_search_paths": "Optional[File]: file containing search paths to pass to rustc and linker",
+         "linker_flags": "Optional[File]: file containing flags to pass to the linker invoked by rustc or cc_common.link",
+         "out_dir": "Optional[File]: directory containing the result of a build script",
+diff --git a/rust/private/rust.bzl b/rust/private/rust.bzl
+--- a/rust/private/rust.bzl
++++ b/rust/private/rust.bzl
+@@ -279,10 +279,12 @@
+         crate_type,
+         disable_pipelining = getattr(ctx.attr, "disable_pipelining", False),
+     ):
+-        rust_metadata = ctx.actions.declare_file(
+-            paths.replace_extension(rust_lib_name, ".rmeta"),
+-            sibling = rust_lib,
+-        )
++        metadata_name = paths.replace_extension(rust_lib_name, ".rmeta")
++        if crate_type == "cdylib":
++            # Cargo permits a cdylib and binary sharing the crate name. Keep
++            # the public shared-library name, but give metadata a private name.
++            metadata_name = ctx.label.name + ".cdylib.rmeta"
++        rust_metadata = ctx.actions.declare_file(metadata_name, sibling = rust_lib)
+         rustc_rmeta_output = generate_output_diagnostics(ctx, rust_metadata)
+         metadata_supports_pipelining = (
+             can_use_metadata_for_pipelining(toolchain, crate_type) and
+diff --git a/rust/private/rustc.bzl b/rust/private/rustc.bzl
+--- a/rust/private/rustc.bzl
++++ b/rust/private/rustc.bzl
+@@ -849,6 +849,7 @@
+         build_info = build_info,
+         dep_info = dep_info,
+         include_link_flags = include_link_flags,
++        include_cdylib_flags = crate_info.type == "cdylib" and not crate_info.is_test,
+         include_transitive_data = not toolchain._incompatible_do_not_include_transitive_data_in_compile_inputs,
+     )
+ 
+@@ -1792,7 +1793,10 @@
+     # passed to the cc_common.link action.
+     emit = ["dep-info", "link"]
+     if build_metadata:
+-        emit.append("metadata")
++        # cdylib metadata has a rule-specific filename to avoid collisions
++        # with a same-named binary. Route the declared File through Args so
++        # output path mapping remains supported.
++        emit.append(("metadata", build_metadata) if crate_info.type == "cdylib" else "metadata")
+     if experimental_use_cc_common_link:
+         emit = ["obj"]
+ 
+@@ -2537,6 +2541,7 @@
+         build_info,
+         dep_info,
+         include_link_flags = True,
++        include_cdylib_flags = False,
+         include_transitive_data = False):
+     """Gathers the outputs from a target's `cargo_build_script` action.
+ 
+@@ -2544,6 +2549,7 @@
+         build_info (BuildInfo): The target Build's dependency info.
+         dep_info (DepInfo): The Depinfo provider form the target Crate's set of inputs.
+         include_link_flags (bool, optional): Whether to include flags like `-l` that instruct the linker to search for a library.
++        include_cdylib_flags (bool, optional): Use scoped linker arguments only for the owning cdylib.
+         include_transitive_data (bool, optional): Whether to include transitive data dependencies in compile inputs.
+ 
+     Returns:
+@@ -2574,8 +2580,12 @@
+             out_dir = build_info.out_dir
+             direct_inputs.append(build_info.out_dir)
+         build_env_file = build_info.rustc_env
+-        if build_info.flags:
+-            build_flags_files.append(build_info.flags)
++        flags = getattr(build_info, "cdylib_flags", None) if include_cdylib_flags else None
++        if flags == None:
++            flags = build_info.flags
++        if flags:
++            build_flags_files.append(flags)
++            direct_inputs.append(flags)
+         if build_info.linker_flags and include_link_flags:
+             build_flags_files.append(build_info.linker_flags)
+             direct_inputs.append(build_info.linker_flags)

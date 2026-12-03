@@ -7,7 +7,7 @@ that uses Tracel xtask.
 
 `xtask` is a repository task runner for Rust workspaces and mixed-language
 repositories. The installed `xtask` binary is a transparent wrapper: it discovers
-the repository layout, compiles the repository-local xtask crate with Cargo, and
+the repository layout, compiles the repository-local xtask crate, and
 forwards task arguments to that crate.
 
 Think of the wrapper as the stable entrypoint and the repository-local xtask
@@ -16,8 +16,8 @@ crate as the project-specific implementation.
 ## Invocation grammar
 
 ```text
-xtask [+nightly|+n] [:<subrepo> ...|:all] [<xtask args...>]
-xtask [+nightly|+n] +clean
+xtask [+nightly|+n] [--cargo|--bazel|--auto] [:<subrepo> ...|:all] [<xtask args...>]
+xtask [+nightly|+n] [--cargo|--bazel|--auto] +clean
 xtask +skill
 xtask +sync
 xtask +update
@@ -29,14 +29,34 @@ Normal help forwarding:
 - `xtask --help` forwards to the underlying repository xtask help.
 - `xtask <command> --help` forwards command help to the selected xtask crate.
 
+## Build modes
+
+- `--cargo`, `--bazel`, and `--auto` are mutually exclusive global flags before
+  `--`. They may appear before or after workspace selectors and task arguments.
+- `--bazel` and `--auto` require the repository xtask's `bazel` Cargo feature.
+- Precedence is the explicit flag, `XTASK_BUILD_BACKEND`, `[build].backend in
+  `xtask.toml`, then the existing feature-dependent default.
+- `--cargo` is the escape hatch for Cargo's incremental workflow. `--bazel`
+  forces native builds and reports unsupported requests. `--auto` uses local
+  timing and source history conservatively, defaulting unfamiliar requests to
+  Cargo. Compiler and test failures are never retried through another backend.
+- The wrapper makes a separate auto decision for compiling the xtask itself;
+  choosing Cargo for bootstrap does not force Cargo for the requested task.
+- Both backend caches remain available when switching. `--auto +clean` cleans
+  both mutable output sets while retaining the shared artifact cache.
+- `XTASK_BACKEND_VERBOSE=1` explains decisions. Measure full command time over
+  editing sessions, including backend changes; isolated fastest rows do not
+  represent a feasible automatic policy.
+
 ## Wrapper modifiers and special commands
 
 - `+nightly` and `+n` select the nightly toolchain for a repository-local
   command or for `+clean`.
-- `+clean` runs `cargo clean --target-dir <persistent-target>` against the
-  persistent xtask build cache. In a standard repository it cleans the root
-  xtask cache; in a monorepo it cleans every discovered subrepo's cache. Use
-  `+n +clean` to clean the nightly cache variant. It accepts neither additional
+- `+clean` cleans outputs for the selected backend. With Cargo it runs
+  `cargo clean --target-dir <persistent-target>` against the persistent xtask
+  target. Bazel mode clears native workspace outputs and keeps shared artifacts;
+  auto mode clears both output sets. In a monorepo it applies to every discovered
+  subrepo. Use `+n +clean` to clean the nightly cache variant. It accepts neither additional
   arguments nor subrepo selectors.
 - `+skill` is handled by the wrapper and prints this agent guide.
 - `+sync` is handled by the wrapper and applies dependency synchronization to
@@ -77,7 +97,8 @@ Monorepo:
 
 ## Persistent xtask cache
 
-Repository-local xtasks always compile into an external Cargo target directory:
+When using Cargo, repository-local xtasks compile into an external target directory.
+Bazel uses separate managed outputs and the shared artifact cache:
 
 ```text
 ~/.cache/xtask/targets/v1/<clone-parent>/<repository>/

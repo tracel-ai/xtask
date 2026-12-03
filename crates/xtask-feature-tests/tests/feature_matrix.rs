@@ -49,6 +49,27 @@ fn custom_only_consumer_compiles_without_base_features() {
 }
 
 #[test]
+fn bazel_feature_compiles_without_enabling_base_commands() {
+    let status = Command::new("cargo")
+        .current_dir(workspace_root())
+        .args([
+            "check",
+            "--quiet",
+            "--package",
+            "xtask-feature-tests",
+            "--no-default-features",
+            "--features",
+            "bazel",
+        ])
+        .status()
+        .expect("Bazel feature fixture should compile");
+    assert!(
+        status.success(),
+        "Bazel opt-in should not require any base command feature"
+    );
+}
+
+#[test]
 fn every_command_feature_compiles_independently() {
     for feature in COMMAND_FEATURES {
         let status = Command::new("cargo")
