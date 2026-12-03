@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v6
       - name: Package and verify against Cargo's temporary local registry
         run: >-
-          cargo +stable package --locked
+          cargo +stable package --locked --all-features
           -p tracel-xtask-build -p tracel-xtask-macros -p tracel-xtask-utils
           -p tracel-xtask -p tracel-xtask-cli
 
@@ -27,7 +27,6 @@ jobs:
     with:
       crate: tracel-xtask-build
       tag-validation: true
-      dry-run-only: false
     secrets:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
 
@@ -37,7 +36,6 @@ jobs:
     with:
       crate: tracel-xtask-utils
       tag-validation: true
-      dry-run-only: false
     secrets:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
 
@@ -49,7 +47,6 @@ jobs:
     with:
       crate: tracel-xtask-macros
       tag-validation: true
-      dry-run-only: false
     secrets:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
 
@@ -59,7 +56,6 @@ jobs:
     with:
       crate: tracel-xtask
       tag-validation: true
-      dry-run-only: false
     needs:
       - tracel-xtask-macros
       - tracel-xtask-utils
@@ -72,7 +68,6 @@ jobs:
     with:
       crate: tracel-xtask-cli
       tag-validation: false
-      dry-run-only: false
     needs:
       - tracel-xtask
     secrets:
