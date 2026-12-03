@@ -375,21 +375,12 @@ pub(crate) fn generate(
                 if build_script.is_some() {
                     deps.normal.push(format!(":build_script_{suffix}"));
                 }
-                if !is_library {
-                    if let Some(lib) = library.filter(|lib| rust_linkable_library(lib)) {
-                        let own_context = if lib.kind.iter().any(|k| k == "proc-macro") {
-                            CompilationContext::Host
-                        } else {
-                            context
-                        };
-                        if own_context == CompilationContext::Host
-                            && lib.kind.iter().any(|k| k == "proc-macro")
-                        {
-                            deps.proc_macros
-                                .push(format!(":lib_{}", own_context.suffix()));
-                        } else {
-                            deps.normal.push(format!(":lib_{}", own_context.suffix()));
-                        }
+                if !is_library && let Some(lib) = library.filter(|lib| rust_linkable_library(lib)) {
+                    if lib.kind.iter().any(|k| k == "proc-macro") {
+                        deps.proc_macros
+                            .push(format!(":lib_{}", CompilationContext::Host.suffix()));
+                    } else {
+                        deps.normal.push(format!(":lib_{}", context.suffix()));
                     }
                 }
                 let mut env = package_env(package, &annotation, uses_manifest_directory);
@@ -2063,13 +2054,13 @@ fn validate_cargo_configuration(
                     path.display()
                 );
             }
-            if let Some(build) = config.get("build").and_then(toml::Value::as_table) {
-                if build.keys().any(|k| !matches!(k.as_str(), "target-dir")) {
-                    bail!(
-                        "Cargo build configuration in {} needs an explicit Bazel translation",
-                        path.display()
-                    );
-                }
+            if let Some(build) = config.get("build").and_then(toml::Value::as_table)
+                && build.keys().any(|k| k != "target-dir")
+            {
+                bail!(
+                    "Cargo build configuration in {} needs an explicit Bazel translation",
+                    path.display()
+                );
             }
         }
     }

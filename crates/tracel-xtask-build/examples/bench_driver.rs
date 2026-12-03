@@ -72,16 +72,16 @@ fn main() -> Result<()> {
             ),
         };
         metrics["engine_invocation_seconds"] = json!(invoke.elapsed().as_secs_f64());
-        if let Ok(after) = fs::read(summary_path) {
-            if before.as_ref() != Some(&after) {
-                let summary: Value = serde_json::from_slice(&after)?;
-                if let Some(compilation) = summary["elapsed_seconds"].as_f64() {
-                    metrics["bazel_build_seconds"] = json!(compilation);
-                    metrics["setup_materialization_and_test_seconds"] =
-                        json!((invoke.elapsed().as_secs_f64() - compilation).max(0.0));
-                }
-                metrics["build_summary"] = summary;
+        if let Ok(after) = fs::read(summary_path)
+            && before.as_ref() != Some(&after)
+        {
+            let summary: Value = serde_json::from_slice(&after)?;
+            if let Some(compilation) = summary["elapsed_seconds"].as_f64() {
+                metrics["bazel_build_seconds"] = json!(compilation);
+                metrics["setup_materialization_and_test_seconds"] =
+                    json!((invoke.elapsed().as_secs_f64() - compilation).max(0.0));
             }
+            metrics["build_summary"] = summary;
         }
         Ok(status)
     })();

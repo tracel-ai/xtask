@@ -243,15 +243,14 @@ impl BuildRequest {
                 request.rustdoc_flags.extend(split_flags(&flags));
             }
         }
-        if request.jobs.is_none() {
-            if let Some(jobs) = request
+        if request.jobs.is_none()
+            && let Some(jobs) = request
                 .env
                 .get("CARGO_BUILD_JOBS")
                 .cloned()
                 .or_else(|| std::env::var("CARGO_BUILD_JOBS").ok())
-            {
-                request.jobs = Some(jobs.parse().map_err(|_|anyhow::anyhow!("CARGO_BUILD_JOBS must be a positive integer for Bazel; select XTASK_BUILD_BACKEND=cargo for relative job limits"))?);
-            }
+        {
+            request.jobs = Some(jobs.parse().map_err(|_|anyhow::anyhow!("CARGO_BUILD_JOBS must be a positive integer for Bazel; select XTASK_BUILD_BACKEND=cargo for relative job limits"))?);
         }
         if request.jobs == Some(0) {
             bail!("Bazel jobs must be positive");

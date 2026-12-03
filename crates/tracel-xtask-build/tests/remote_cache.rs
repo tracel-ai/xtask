@@ -192,12 +192,11 @@ struct Shutdown<'a>(&'a Engine, bool);
 
 impl Drop for Shutdown<'_> {
     fn drop(&mut self) {
-        if self.1 {
-            if let Ok(config) =
+        if self.1
+            && let Ok(config) =
                 tracel_xtask_build::config::Config::load(self.0.workspace(), self.0.workspace())
-            {
-                let _ = tracel_xtask_build::cache::purge_workspace(&config, self.0.workspace());
-            }
+        {
+            let _ = tracel_xtask_build::cache::purge_workspace(&config, self.0.workspace());
         }
     }
 }

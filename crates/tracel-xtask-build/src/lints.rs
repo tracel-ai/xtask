@@ -82,14 +82,15 @@ fn render_flags(lints: &toml::Value) -> Result<Vec<String>> {
                         })
                         .transpose()?
                         .unwrap_or(0);
-                    if tool == "rust" && name == "unexpected_cfgs" {
-                        if let Some(cfgs) = options.get("check-cfg") {
-                            for cfg in cfgs.as_array().context("check-cfg must be an array")? {
-                                check_cfg.push(format!(
-                                    "--check-cfg={}",
-                                    cfg.as_str().context("check-cfg values must be strings")?
-                                ));
-                            }
+                    if tool == "rust"
+                        && name == "unexpected_cfgs"
+                        && let Some(cfgs) = options.get("check-cfg")
+                    {
+                        for cfg in cfgs.as_array().context("check-cfg must be an array")? {
+                            check_cfg.push(format!(
+                                "--check-cfg={}",
+                                cfg.as_str().context("check-cfg values must be strings")?
+                            ));
                         }
                     }
                     (level, priority)

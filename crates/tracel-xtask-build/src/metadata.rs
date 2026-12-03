@@ -972,13 +972,12 @@ fn parse_compilation_units(output: &str) -> Result<CargoUnits> {
         if let Some(previous) = result
             .features
             .insert((name.clone(), context), enabled.clone())
+            && previous != enabled
         {
-            if previous != enabled {
-                bail!(
-                    "package '{name}' has distinct feature sets within its {} compilation configuration",
-                    context.suffix()
-                );
-            }
+            bail!(
+                "package '{name}' has distinct feature sets within its {} compilation configuration",
+                context.suffix()
+            );
         }
         let key = (name.clone(), context);
         if reference {
@@ -1066,10 +1065,10 @@ fn project_compilation_units(metadata: &mut Metadata, output: &str) -> Result<()
                 for item in package.features.get(feature).into_iter().flatten() {
                     if let Some(alias) = item.strip_prefix("dep:") {
                         active_optional.insert(alias.into());
-                    } else if let Some((alias, _)) = item.split_once('/') {
-                        if !alias.ends_with('?') {
-                            active_optional.insert(alias.into());
-                        }
+                    } else if let Some((alias, _)) = item.split_once('/')
+                        && !alias.ends_with('?')
+                    {
+                        active_optional.insert(alias.into());
                     }
                 }
             }
