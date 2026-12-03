@@ -16,17 +16,16 @@ fn native_build_scripts_and_proc_macros_keep_host_features_isolated() {
             }
         }
         let _clean = Clean(&engine);
-        let request = BuildRequest::from_cargo_args(
-            &["build", "-p", "app", "--offline", "--jobs", "4"],
-            workspace,
-            None,
-        )
-        .unwrap();
+        // A fresh fixture must be able to provision its native toolchain.
+        let mut request =
+            BuildRequest::from_cargo_args(&["build", "-p", "app", "--jobs", "4"], workspace, None)
+                .unwrap();
         let binary = engine.build_binary(&request, "app", "app").unwrap();
         let output = Command::new(&binary).output().unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"host-isolated\n");
         // The graph must remain cached while preserving the two compilations.
+        request.offline = true;
         engine.build_binary(&request, "app", "app").unwrap();
         let summary: serde_json::Value = serde_json::from_slice(
             &fs::read(engine.paths().workspace_root.join("last-build.json")).unwrap(),
