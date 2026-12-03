@@ -68,7 +68,15 @@ fn native_mixed_crate_type_dependencies_preserve_rust_linking() {
 
 fn exercise(root: &Path) {
     let baseline = Command::new("cargo")
-        .args(["run", "-vv", "--jobs", "4", "-p", "mixed-app"])
+        .args([
+            "build",
+            "-vv",
+            "--message-format=json",
+            "--jobs",
+            "4",
+            "-p",
+            "mixed-app",
+        ])
         .current_dir(root)
         .output()
         .unwrap();
@@ -77,19 +85,26 @@ fn exercise(root: &Path) {
         "{}",
         String::from_utf8_lossy(&baseline.stderr)
     );
-    assert_eq!(baseline.stdout, b"42\n");
     let diagnostics = String::from_utf8_lossy(&baseline.stderr);
     assert!(
         diagnostics.contains("--crate-type lib --crate-type cdylib --crate-type staticlib"),
         "must observe Cargo compiling the declared mixed outputs"
     );
-    let dependencies =
-        PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap()).join("debug/deps");
-    let outputs: Vec<_> = fs::read_dir(dependencies)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("libmixed_sdk"))
+    // Cargo can place dependency outputs in its intermediate build directory.
+    // Use the artifact paths it reports for both the dependency and executable.
+    let messages: Vec<serde_json::Value> = String::from_utf8_lossy(&baseline.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    let artifact = |target| {
+        messages
+            .iter()
+            .find(|message| {
+                message["reason"] == "compiler-artifact" && message["target"]["name"] == target
+            })
+            .unwrap_or_else(|| panic!("missing Cargo artifact for {target}"))
+    };
+    let outputs = artifact("mixed_sdk")["filenames"].as_array().unwrap();
     for extension in [
         "rlib",
         "a",
@@ -100,12 +115,19 @@ fn exercise(root: &Path) {
         },
     ] {
         assert!(
-            outputs
-                .iter()
-                .any(|name| name.ends_with(&format!(".{extension}"))),
+            outputs.iter().any(|name| Path::new(name.as_str().unwrap())
+                .extension()
+                .is_some_and(|ext| ext == extension)),
             "Cargo output {extension} missing: {outputs:?}"
         );
     }
+    let baseline_binary = artifact("mixed-app")["executable"].as_str().unwrap();
+    let baseline = Command::new(baseline_binary)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(baseline.status.success());
+    assert_eq!(baseline.stdout, b"42\n");
     let engine = Engine::new(root, root).unwrap();
     let _purge = Purge(&engine);
     let request =
