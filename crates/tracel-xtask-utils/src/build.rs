@@ -247,7 +247,7 @@ pub fn run_cargo(
 ) -> anyhow::Result<()> {
     #[cfg(not(feature = "bazel"))]
     {
-        return process::run_process("cargo", args, envs, path, error_msg);
+        process::run_process("cargo", args, envs, path, error_msg)
     }
     #[cfg(feature = "bazel")]
     {
@@ -283,7 +283,7 @@ pub fn run_cargo_for_workspace<'a>(
 ) -> anyhow::Result<()> {
     #[cfg(not(feature = "bazel"))]
     {
-        return process::run_process_for_workspace(
+        process::run_process_for_workspace(
             "cargo",
             args,
             envs,
@@ -293,7 +293,7 @@ pub fn run_cargo_for_workspace<'a>(
             error_msg,
             ignore_log,
             ignore_msg,
-        );
+        )
     }
     #[cfg(feature = "bazel")]
     {
@@ -335,9 +335,9 @@ pub fn run_cargo_for_package(
     }
     #[cfg(not(feature = "bazel"))]
     {
-        return process::run_process_for_package(
+        process::run_process_for_package(
             "cargo", package, args, envs, excluded, only, error_msg, ignore_log, ignore_msg,
-        );
+        )
     }
     #[cfg(feature = "bazel")]
     {
