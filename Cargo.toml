@@ -35,7 +35,8 @@ syn = {version = "~2.0" , features = ["full"]}
 time = { version = "0.3.47", features = ["parsing", "formatting"] }
 toml = { version = "0.9.8", default-features = false, features = ["display", "parse", "serde"] }
 ureq = { version = "3.2", features = ["_tls", "json"] }
-zip = "6.0.0"
+# Terraform release archives use Deflate.
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # for tests
 rstest = "0.25.0"
