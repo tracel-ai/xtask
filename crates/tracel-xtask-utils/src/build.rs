@@ -497,12 +497,12 @@ fn select_native(
         }
         return Ok((decision, None, cwd.clone(), cwd, false));
     }
-    if preliminary == Core::Auto {
-        if let NativeCapability::UnsupportedNative { reason } = capability() {
-            let decision = BackendDecision::cargo(reason);
-            crate::group_info!("Build backend: cargo ({})", decision.reason);
-            return Ok((decision, None, cwd.clone(), cwd, false));
-        }
+    if preliminary == Core::Auto
+        && let NativeCapability::UnsupportedNative { reason } = capability()
+    {
+        let decision = BackendDecision::cargo(reason);
+        crate::group_info!("Build backend: cargo ({})", decision.reason);
+        return Ok((decision, None, cwd.clone(), cwd, false));
     }
     let (_, workspace) = project_paths(args, &cwd, envs);
     let repository = repository_root(&workspace, envs);
