@@ -8,6 +8,7 @@ license.workspace = true
 name = "tracel-xtask-cli"
 readme.workspace = true
 repository = "https://github.com/tracel-ai/xtask/tree/main/crates/tracel-xtask-cli"
+rust-version = "1.88"
 version = "1.3.0"
 
 [[bin]]

@@ -16,6 +16,14 @@ fn native_rust_actions_roundtrip() {
     fs::create_dir_all(root.join("app/tests")).unwrap();
     fs::create_dir_all(root.join("derive/src")).unwrap();
     fs::create_dir_all(root.join("flags/src")).unwrap();
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        r#"[target.wasm32-unknown-unknown]
+rustflags = ['--cfg', 'getrandom_backend="wasm_js"']
+"#,
+    )
+    .unwrap();
     fs::write(
         root.join("Cargo.toml"),
         "[workspace]\nmembers=['app','derive','flags']\nresolver='2'\n[profile.dev]\ndebug=0\n",
@@ -179,6 +187,13 @@ fn exercise(root: &Path) {
         changed["action_count"].as_u64().unwrap() > 0,
         "changed source must execute native compilation"
     );
+    let release = BuildRequest::from_cargo_args(
+        &["build", "--locked", "--release", "-p", "app", "--lib"],
+        root,
+        None,
+    )
+    .unwrap();
+    assert!(engine.execute(&release).unwrap().success());
 }
 
 struct Shutdown<'a>(&'a Engine);

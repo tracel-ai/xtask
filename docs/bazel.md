@@ -9,10 +9,9 @@ Generated Bazel modules do not modify or load a repository's existing Bazel conf
 
 See [backend modes](backend-modes.md) for source installation, consumer setup,
 configuration precedence, separate bootstrap selection, and session comparisons.
-The framework is v6; the standalone CLI retains version 1.3.0. While these changes
-are unreleased, install that CLI from this checkout with
-`cargo install --path crates/tracel-xtask-cli --locked`; an existing registry
-installation with the same version number may not include the new flags.
+Install the matching standalone CLI with
+`cargo install tracel-xtask-cli --version 1.3.0 --locked`. The CLI and framework
+require Rust 1.88 or later.
 
 ## Compilation graph
 
@@ -59,7 +58,7 @@ With an explicit Cargo `--target`, user target flags do not apply to host compil
 Changing profiles still changes Bazel's compilation mode and can discard its analysis cache;
 this does not eliminate warm configuration-switch overhead.
 
-The managed module applies four small patches to the pinned `rules_rust` version. They preserve
+The managed module applies five patches to the pinned `rules_rust` version. They preserve
 build-script `cargo:rustc-check-cfg` and `cargo::rustc-check-cfg` declarations, keep Cargo's default
 Clippy warning levels unless the manifest or caller changes them, and pass host compiler settings
 to Clippy. Build scripts receive user-only `CARGO_ENCODED_RUSTFLAGS`, target cfg values and
@@ -70,12 +69,17 @@ in xtask and materialized only in its managed Bazel graph. Doctest snippets use 
 `RUSTDOCFLAGS` / `CARGO_ENCODED_RUSTDOCFLAGS` and Cargo's rustdoc defaults; the linked
 libraries continue to use the requested compiler profile and `RUSTFLAGS`.
 
-Mixed `lib`/`rlib` plus `cdylib`/`staticlib` declarations are supported when consumed as Rust
-dependencies: the native rule emits the Rust library used by the consumer. Cargo also builds the
-declared foreign ABI artifacts for that dependency; xtask does not emit those unused artifacts.
-Requesting the mixed library itself as a primary output still requires `XTASK_BUILD_BACKEND=cargo`.
-Pure foreign libraries and Rust `dylib` output requests remain unsupported. This output difference
-must be accounted for when comparing compilation work or timings with Cargo.
+Native `cdylib` targets produce C ABI shared libraries. Mixed `lib`/`rlib` plus `cdylib`
+targets produce both outputs when selected directly; Rust dependencies use the Rust library.
+Pure `cdylib` dependencies are built as artifacts without a Rust `--extern` entry. Check and
+Clippy use metadata instead of linking those artifacts, and unit tests remain supported.
+Build-script `rustc-link-arg-cdylib` and legacy `rustc-cdylib-link-arg` directives apply only
+to the owning shared library. Pure `cdylib` targets do not have Rust doctests.
+
+Mixed declarations containing `staticlib` remain supported only as Rust dependencies.
+Primary `staticlib` and Rust `dylib` output requests still require `XTASK_BUILD_BACKEND=cargo`.
+For mixed declarations consumed only as Rust dependencies, xtask omits unused ABI artifacts
+that Cargo also builds. Account for that difference when comparing compilation work or timings.
 
 User compiler flags that change a declared conditional dependency predicate require
 `XTASK_BUILD_BACKEND=cargo`. The native backend checks those predicates before active dependency
@@ -195,9 +199,13 @@ The native backend currently manages host builds on Linux and macOS with x86_64 
 Undated nightly or beta toolchains, private registry mappings, custom target specifications,
 cross-compilation that requires unmanaged target linkers, and Cargo settings without a faithful
 native translation require `XTASK_BUILD_BACKEND=cargo`. Examples include custom runners or compiler
-wrappers, profile package/build overrides, LTO, incremental compiler flags, and undeclared build
-environment. Select the Cargo override for those workflows; xtask does not silently change their
-compilation semantics.
+wrappers, per-package profile overrides, LTO, incremental compiler flags, and undeclared build
+environment. The backend applies `build-override.opt-level` to host compilation. Other
+build-override settings require Cargo.
+
+Cargo configuration for an unrelated exact target triple is allowed. For example, a
+`[target.wasm32-unknown-unknown]` Rust flag can coexist with a native Linux build.
+Applicable target settings and conditional target selectors still require Cargo.
 
 `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` selecting `target-cpu=native` require the Cargo
 override: the actual CPU model is not represented by the portable shared-cache platform key.

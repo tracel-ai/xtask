@@ -104,6 +104,9 @@ Without `bazel`, the existing Cargo behavior is preserved. The `all` and `utils-
 enable Bazel. Cargo manifests and lockfiles remain the dependency source; xtask manages the generated
 Bazel graph, runtime and caches outside the checkout.
 
+Native library builds support `cdylib` outputs, including targets that also provide an `rlib`
+for Rust consumers. See the [native backend guide](docs/bazel.md) for supported outputs and build inputs.
+
 ### Choose a build backend
 
 With the feature enabled, select one mutually exclusive global mode:
@@ -189,15 +192,10 @@ forcing an unsupported native workflow reports an error. Remote execution is out
 
 ### Install xtask CLI
 
-```bash
-cargo install tracel-xtask-cli
-```
-
-The framework is version `6.0.0`; the CLI is versioned independently and remains `1.3.0` in this
-checkout. To use this checkout's backend-mode support, install the CLI from the repository root:
+Use Rust 1.88 or later to install the standalone CLI for framework v6:
 
 ```sh
-cargo install --path crates/tracel-xtask-cli --locked --force
+cargo install tracel-xtask-cli --version 1.3.0 --locked
 ```
 
 #### Persistent xtask build cache

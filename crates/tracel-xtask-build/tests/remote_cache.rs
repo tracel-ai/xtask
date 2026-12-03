@@ -221,9 +221,11 @@ fn remote_cache_round_trip_and_write_authorization() {
     .host()
     .unwrap();
     let fixture = tempfile::tempdir().unwrap();
-    let workspace = fixture.path().join("workspace");
-    fs::create_dir_all(workspace.join("src")).unwrap();
-    fs::write(workspace.join("Cargo.toml"), "[workspace]\n[package]\nname='remote-fixture'\nversion='0.0.0'\nedition='2024'\n[profile.dev]\ndebug=0\n").unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let writer_workspace = root.join("writer-checkout");
+    let reader_workspace = root.join("reader-checkout");
+    fs::create_dir_all(writer_workspace.join("src")).unwrap();
+    fs::write(writer_workspace.join("Cargo.toml"), "[workspace]\n[package]\nname='remote-fixture'\nversion='0.0.0'\nedition='2024'\n[profile.dev]\ndebug=0\n").unwrap();
     let unique = format!(
         "remote-{}-{}",
         std::process::id(),
@@ -233,22 +235,27 @@ fn remote_cache_round_trip_and_write_authorization() {
             .as_nanos()
     );
     fs::write(
-        workspace.join("src/main.rs"),
+        writer_workspace.join("src/main.rs"),
         format!("fn main() {{ println!({}); }}\n", quote(&unique)),
     )
     .unwrap();
     assert!(
         Command::new("cargo")
             .args(["generate-lockfile", "--offline"])
-            .current_dir(&workspace)
+            .current_dir(&writer_workspace)
             .status()
             .unwrap()
             .success()
     );
-    let cache_home = fixture.path().join("xtask-cache");
-    write_config(&workspace, &fixture.path().join("writer-disk"), &url, true);
+    fs::create_dir_all(reader_workspace.join("src")).unwrap();
+    for source in ["Cargo.toml", "Cargo.lock", "src/main.rs"] {
+        fs::copy(writer_workspace.join(source), reader_workspace.join(source)).unwrap();
+    }
+
+    let writer_home = root.join("writer-home");
+    write_config(&writer_workspace, &root.join("writer-disk"), &url, true);
     let initial_files = remote_file_count(&url);
-    let writer = run_child(&workspace, &cache_home, "writer", &unique);
+    let writer = run_child(&writer_workspace, &writer_home, "writer", &unique);
     assert_eq!(writer["success"], true);
     let populated_files = remote_file_count(&url);
     assert!(
@@ -256,14 +263,17 @@ fn remote_cache_round_trip_and_write_authorization() {
         "authorized native build must populate the remote CAS and action cache"
     );
 
-    // The previous stage cleaned all mutable action outputs. A different empty
-    // disk cache makes this restoration depend on the remote service.
-    write_config(&workspace, &fixture.path().join("reader-disk"), &url, false);
-    let reader = run_child(&workspace, &cache_home, "reader", &unique);
+    // The separate checkout and cache home start without generated workspaces,
+    // mutable Bazel outputs, or entries in the disk cache.
+    let reader_home = root.join("reader-home");
+    let disk_cache = root.join("reader-disk");
+    assert!(!reader_home.exists() && !disk_cache.exists());
+    write_config(&reader_workspace, &disk_cache, &url, false);
+    let reader = run_child(&reader_workspace, &reader_home, "reader", &unique);
     assert_eq!(reader["success"], true);
     assert!(
         reader["remote_cache_hits"].as_u64().unwrap_or(0) > 0,
-        "fresh local outputs must be restored from remote actions"
+        "a fresh checkout must reuse remote actions"
     );
     eprintln!(
         "Remote fixture: {} new server entries, {} restored actions, writer {:.2}s, reader {:.2}s",
@@ -273,15 +283,14 @@ fn remote_cache_round_trip_and_write_authorization() {
         reader["elapsed_seconds"].as_f64().unwrap_or(0.0),
     );
 
-    let disk_cache = fixture.path().join("reader-disk");
     let restored_artifacts = disk_artifact_count(&disk_cache);
     let changed = format!("{unique}-changed");
     fs::write(
-        workspace.join("src/main.rs"),
+        reader_workspace.join("src/main.rs"),
         format!("fn main() {{ println!({}); }}\n", quote(&changed)),
     )
     .unwrap();
-    let readonly = run_child(&workspace, &cache_home, "read-only-miss", &changed);
+    let readonly = run_child(&reader_workspace, &reader_home, "read-only-miss", &changed);
     assert_eq!(readonly["success"], true);
     assert_eq!(
         remote_file_count(&url),
@@ -298,7 +307,7 @@ fn remote_cache_round_trip_and_write_authorization() {
         local_artifacts - restored_artifacts
     );
 
-    let probe = fixture.path().join("unauthorized-upload");
+    let probe = root.join("unauthorized-upload");
     fs::write(&probe, changed.as_bytes()).unwrap();
     let digest = format!("{:x}", Sha256::digest(changed.as_bytes()));
     let response = curl(
@@ -326,7 +335,7 @@ fn remote_cache_round_trip_and_write_authorization() {
 
     // Both protocol stores need server authorization. A valid ActionResult
     // payload ensures rejection is for authorization rather than validation.
-    let action_probe = fixture.path().join("unauthorized-action-upload.json");
+    let action_probe = root.join("unauthorized-action-upload.json");
     fs::write(&action_probe, br#"{"exitCode":0}"#).unwrap();
     let response = curl(
         &format!("{}/ac/{digest}", url.trim_end_matches('/')),

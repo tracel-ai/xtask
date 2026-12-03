@@ -19,11 +19,15 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     env:
-      XTASK_CACHE_HOME: ${{ runner.temp }}/xtask-bazel-native
-      XTASK_FIXTURE_CACHE_HOME: ${{ runner.temp }}/xtask-bazel-native
       CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@v6
+      - name: Set local fixture cache paths
+        shell: bash
+        run: |
+          printf '%s\n' \
+            "XTASK_CACHE_HOME=$RUNNER_TEMP/xtask-bazel-native" \
+            "XTASK_FIXTURE_CACHE_HOME=$RUNNER_TEMP/xtask-bazel-native" >> "$GITHUB_ENV"
       - name: Install Rust
         uses: tracel-ai/github-actions/install-rust@v11
         with:
@@ -38,7 +42,13 @@ jobs:
       - name: Bazel-enabled consumer commands compile
         run: cargo check --package xtask-feature-tests --no-default-features --features bazel,build,compile,check,test,clean,validate
       - name: Native compilation, tests, and cache restoration
-        run: cargo test --package tracel-xtask-build --test native_bazel --test unit_contexts --test git_workspace --test example_bazel --test doctest_bazel --test check_bazel --test diagnostics_bazel --test compiler_settings_bazel --test build_script_flags_bazel --test mixed_crate_types_bazel --test conditional_dependency_cfg_bazel -- --ignored --nocapture --test-threads=1
+        run: >-
+          cargo test --package tracel-xtask-build
+          --test native_bazel --test unit_contexts --test git_workspace
+          --test example_bazel --test doctest_bazel --test check_bazel
+          --test diagnostics_bazel --test compiler_settings_bazel --test build_script_flags_bazel
+          --test mixed_crate_types_bazel --test conditional_dependency_cfg_bazel --test cdylib_bazel
+          -- --ignored --nocapture --test-threads=1
       - name: Installed CLI bootstrap and legacy Cargo override
         run: cargo test --package tracel-xtask-cli --test bazel_bootstrap -- --ignored --nocapture
 
@@ -48,8 +58,6 @@ jobs:
     timeout-minutes: 30
     env:
       XTASK_TEST_REMOTE_CACHE_URL: https://localhost:9090
-      XTASK_TEST_REMOTE_CACHE_CA: ${{ runner.temp }}/bazel-remote-fixture/tls/ca.pem
-      XTASK_TEST_REMOTE_CACHE_WRITER_HELPER: ${{ runner.temp }}/bazel-remote-fixture/writer-helper
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust
@@ -62,6 +70,9 @@ jobs:
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/bazel-remote-fixture"
+          printf '%s\n' \
+            "XTASK_TEST_REMOTE_CACHE_CA=$fixture/tls/ca.pem" \
+            "XTASK_TEST_REMOTE_CACHE_WRITER_HELPER=$fixture/writer-helper" >> "$GITHUB_ENV"
           mkdir -p "$fixture/tls" "$fixture/data"
           chmod 700 "$fixture/tls"
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 \

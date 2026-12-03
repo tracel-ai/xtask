@@ -371,10 +371,14 @@ impl Engine {
         if let Some(jobs) = request.jobs {
             command.arg(format!("--jobs={jobs}"));
         }
+        if matches!(
+            request.operation,
+            BuildOperation::Check | BuildOperation::Clippy
+        ) {
+            command.arg("--@rules_rust//rust/settings:always_enable_metadata_output_groups=true");
+        }
         if request.operation == BuildOperation::Check {
-            command
-                .arg("--@rules_rust//rust/settings:always_enable_metadata_output_groups=true")
-                .arg("--output_groups=build_metadata");
+            command.arg("--output_groups=build_metadata");
         }
         if request.operation == BuildOperation::Clippy {
             for flag in &request.clippy_flags {

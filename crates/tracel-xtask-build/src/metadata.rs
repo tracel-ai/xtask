@@ -1,5 +1,5 @@
 use crate::{BuildOperation, BuildRequest};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -74,6 +74,30 @@ pub(crate) struct Dependency {
 impl Dependency {
     pub fn alias(&self) -> &str {
         self.rename.as_deref().unwrap_or(&self.name)
+    }
+
+    fn extern_name(&self, package: &Package) -> String {
+        // Manifest keys activate optional dependencies, but an unrenamed Rust
+        // dependency is imported under its library target name (xml-rs -> xml).
+        // Explicit Cargo renames take precedence over that target name.
+        self.rename
+            .as_deref()
+            .or_else(|| {
+                package.targets.iter().find_map(|target| {
+                    target
+                        .kind
+                        .iter()
+                        .any(|kind| {
+                            matches!(
+                                kind.as_str(),
+                                "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+                            )
+                        })
+                        .then_some(target.name.as_str())
+                })
+            })
+            .unwrap_or(&self.name)
+            .replace('-', "_")
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,16 +313,73 @@ pub(crate) fn resolve_selected_for_target(
     target: &str,
 ) -> Result<Metadata> {
     fs::create_dir_all(directory)?;
+    // Cargo reports canonical manifest paths, including the manifests of
+    // projected binary packages inside this generated workspace.
+    let directory = directory.canonicalize()?;
+    let directory = directory.as_path();
     let selected = selected_packages(metadata, request)?;
     let mut dependencies = toml::map::Map::new();
     let mut binary_projections = BTreeMap::new();
+    // Cargo allows CLI features on an unselected workspace dependency, e.g.
+    // `-p burn-nn --features burn-core/flex`. The synthetic root must retain
+    // that request rather than silently dropping it. Only add feature roots
+    // along unconditional, nonoptional normal workspace edges: adding a root
+    // for a host-only or inactive dependency would change Cargo's contexts.
+    let mut reachable: BTreeSet<String> = selected.iter().map(|p| p.name.clone()).collect();
+    loop {
+        let before = reachable.len();
+        for package in &metadata.packages {
+            if !reachable.contains(&package.name)
+                || package
+                    .targets
+                    .iter()
+                    .any(|t| t.kind.iter().any(|k| k == "proc-macro"))
+            {
+                continue;
+            }
+            for dependency in &package.dependencies {
+                if dependency.kind.is_none()
+                    && dependency.target.is_none()
+                    && !dependency.optional
+                    && metadata.packages.iter().any(|p| {
+                        p.name == dependency.name
+                            && dependency.path.as_deref() == p.manifest_path.parent()
+                    })
+                {
+                    reachable.insert(dependency.name.clone());
+                }
+            }
+        }
+        if before == reachable.len() {
+            break;
+        }
+    }
+    let mut qualified: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for feature in &request.features {
+        let Some((name, feature)) = feature.split_once('/') else {
+            continue;
+        };
+        if selected.iter().any(|p| p.name == name) {
+            continue;
+        }
+        let package = metadata.packages.iter().find(|p| p.name == name && reachable.contains(name))
+            .with_context(|| format!("qualified feature '{name}/{feature}' requires a selected package or an unconditional normal workspace dependency; use XTASK_BUILD_BACKEND=cargo for other feature contexts"))?;
+        ensure!(
+            package.features.contains_key(feature),
+            "feature '{feature}' is not defined by dependency '{name}'"
+        );
+        qualified
+            .entry(name.into())
+            .or_default()
+            .insert(feature.into());
+    }
     for package in &selected {
         let mut dep = toml::map::Map::new();
         dep.insert("package".into(), toml::Value::String(package.name.clone()));
         let dependency_path = if !package.targets.iter().any(|t| {
             t.kind
                 .iter()
-                .any(|k| k == "lib" || k == "rlib" || k == "proc-macro")
+                .any(|k| matches!(k.as_str(), "lib" | "rlib" | "proc-macro" | "cdylib"))
         }) {
             let projection = directory.join("binary-roots").join(&package.name);
             project_binary_resolution(package, &projection)?;
@@ -370,6 +451,49 @@ pub(crate) fn resolve_selected_for_target(
                 );
             }
         }
+    }
+    for (name, features) in qualified {
+        let package = metadata.packages.iter().find(|p| p.name == name).unwrap();
+        let path = package
+            .manifest_path
+            .parent()
+            .unwrap()
+            .display()
+            .to_string();
+        if let Some((_, existing)) = dependencies.iter_mut().find(|(_, dep)| {
+            dep.get("package").and_then(toml::Value::as_str) == Some(name.as_str())
+                && dep.get("path").and_then(toml::Value::as_str) == Some(path.as_str())
+        }) {
+            // The package may already be a selected crate's dev-dependency.
+            // Cargo rejects depending on it again under a second root alias.
+            let enabled = existing
+                .as_table_mut()
+                .unwrap()
+                .entry("features")
+                .or_insert_with(|| toml::Value::Array(Vec::new()))
+                .as_array_mut()
+                .unwrap();
+            for feature in features {
+                let feature = toml::Value::String(feature);
+                if !enabled.contains(&feature) {
+                    enabled.push(feature);
+                }
+            }
+            continue;
+        }
+        let dep = toml::map::Map::from_iter([
+            ("package".into(), toml::Value::String(name)),
+            ("path".into(), toml::Value::String(path)),
+            ("default-features".into(), toml::Value::Boolean(false)),
+            (
+                "features".into(),
+                toml::Value::Array(features.into_iter().map(toml::Value::String).collect()),
+            ),
+        ]);
+        dependencies.insert(
+            format!("feature_root_{}", dependencies.len()),
+            toml::Value::Table(dep),
+        );
     }
     let mut package = toml::map::Map::new();
     package.insert(
@@ -551,8 +675,13 @@ pub(crate) fn resolve_selected_for_target(
                     sanitize(dependency.alias())
                 );
                 if let Some(edge) = root_node.deps.iter().find(|edge| edge.name == alias) {
+                    let child = resolved
+                        .packages
+                        .iter()
+                        .find(|package| package.id == edge.pkg)
+                        .context("resolved dev dependency package missing")?;
                     let dev_edge = Edge {
-                        name: dependency.alias().replace('-', "_"),
+                        name: dependency.extern_name(child),
                         pkg: edge.pkg.clone(),
                         dep_kinds: vec![DepKind {
                             kind: Some("dev".into()),
@@ -968,7 +1097,7 @@ fn project_compilation_units(metadata: &mut Metadata, output: &str) -> Result<()
                         kind_name.into(),
                     )) && package.dependencies.iter().any(|dependency| {
                         dependency.name == child.name
-                            && dependency.alias().replace('-', "_") == edge.name
+                            && dependency.extern_name(child) == edge.name
                             && dependency.kind.as_deref().unwrap_or("normal") == kind_name
                             && dependency.target == kind.target
                             && (!dependency.optional
@@ -1870,6 +1999,123 @@ mod tests {
         assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn resolves_binary_package_through_symlinked_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("consumer");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+
+        let cache = fixture.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        let alias = fixture.path().join("cache-alias");
+        std::os::unix::fs::symlink(&cache, &alias).unwrap();
+
+        let discovery = cargo_metadata(None, &root, None, true, true).unwrap();
+        let request = BuildRequest::from_cargo_args(&["build", "--offline"], &root, None).unwrap();
+        let resolved = resolve_selected(&discovery, &request, &alias.join("resolution")).unwrap();
+        assert_eq!(resolved.packages.len(), 1);
+        assert_eq!(resolved.packages[0].id, discovery.packages[0].id);
+        assert_eq!(
+            resolved.packages[0].manifest_path,
+            root.join("Cargo.toml").canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn qualified_features_on_unselected_workspace_dependencies_are_preserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for name in ["app", "engine", "runtime"] {
+            fs::create_dir_all(root.join(name).join("src")).unwrap();
+            fs::write(root.join(name).join("src/lib.rs"), "").unwrap();
+        }
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['app','engine','runtime']\nresolver='2'\n",
+        )
+        .unwrap();
+        fs::write(root.join("app/Cargo.toml"), "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nengine={path='../engine',default-features=false}\n").unwrap();
+        fs::write(root.join("engine/Cargo.toml"), "[package]\nname='engine'\nversion='0.1.0'\n[features]\nflex=['dep:runtime']\ndefault=['unwanted']\nunwanted=[]\n[dependencies]\nruntime={path='../runtime',optional=true}\n").unwrap();
+        fs::write(
+            root.join("runtime/Cargo.toml"),
+            "[package]\nname='runtime'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let discovery = cargo_metadata(None, root, None, true, true).unwrap();
+        let request = BuildRequest::from_cargo_args(
+            &[
+                "test",
+                "-p",
+                "app",
+                "--features",
+                "engine/flex",
+                "--offline",
+            ],
+            root,
+            None,
+        )
+        .unwrap();
+        let resolved = resolve_selected(&discovery, &request, &root.join("resolved")).unwrap();
+        let engine = resolved
+            .packages
+            .iter()
+            .find(|p| p.name == "engine")
+            .unwrap();
+        let node = resolved
+            .resolve
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|n| n.id == engine.id)
+            .unwrap();
+        assert!(node.features.iter().any(|f| f == "flex"));
+        assert!(!node.features.iter().any(|f| f == "unwanted"));
+        assert!(resolved.packages.iter().any(|p| p.name == "runtime"));
+        let app = root.join("app/Cargo.toml");
+        fs::write(
+            &app,
+            fs::read_to_string(&app).unwrap()
+                + "[dev-dependencies]\nengine={path='../engine',default-features=false}\n",
+        )
+        .unwrap();
+        let discovery = cargo_metadata(None, root, None, true, true).unwrap();
+        let with_dev = resolve_selected(&discovery, &request, &root.join("resolved-dev")).unwrap();
+        let engine = with_dev
+            .packages
+            .iter()
+            .find(|p| p.name == "engine")
+            .unwrap();
+        assert!(
+            with_dev
+                .resolve
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|n| n.id == engine.id)
+                .unwrap()
+                .features
+                .iter()
+                .any(|f| f == "flex")
+        );
+        let mut invalid = request;
+        invalid.features = vec!["runtime/nonexistent".into()];
+        assert!(
+            resolve_selected(&discovery, &invalid, &root.join("invalid"))
+                .unwrap_err()
+                .to_string()
+                .contains("qualified feature")
+        );
+    }
+
     #[test]
     fn ascii_tree_branches_preserve_host_features_and_build_edges() {
         let parsed = parse_compilation_units("|root v0.1.0||\n|-- |flags v0.1.0|target|\n|   `-- |leaf v0.1.0||\n|-- |macros v0.1.0 (proc-macro)||\n|   `-- |flags v0.1.0|host|\n|       `-- |leaf v0.1.0||\n`-- |app v0.1.0||\n    [build-dependencies]\n    `-- |flags v0.1.0|host|\n        `-- |leaf v0.1.0||\n").unwrap();
@@ -1984,7 +2230,10 @@ mod tests {
             .iter()
             .find(|p| p.name == "explicit-rlib")
             .unwrap();
-        assert_eq!(package.manifest_path, root.join("Cargo.toml"));
+        assert_eq!(
+            package.manifest_path,
+            root.join("Cargo.toml").canonicalize().unwrap()
+        );
         assert_eq!(package.targets[0].kind, ["rlib"]);
         assert!(!resolution.join("binary-roots").exists());
         let node = resolved
@@ -1996,6 +2245,107 @@ mod tests {
             .find(|n| n.id == package.id)
             .unwrap();
         assert!(node.features.iter().any(|feature| feature == "chosen"));
+    }
+
+    #[test]
+    fn cdylib_workspace_root_and_dependency_share_one_cargo_identity() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['sdk','consumer']\nresolver='2'\n",
+        )
+        .unwrap();
+        for name in ["sdk", "consumer"] {
+            fs::create_dir_all(root.join(name).join("src")).unwrap();
+            fs::write(root.join(name).join("src/lib.rs"), "").unwrap();
+        }
+        fs::write(root.join("sdk/Cargo.toml"), "[package]\nname='sdk'\nversion='0.1.0'\n[lib]\ncrate-type=['cdylib']\n[features]\nchosen=[]\n").unwrap();
+        fs::write(root.join("consumer/Cargo.toml"), "[package]\nname='consumer'\nversion='0.1.0'\n[dependencies]\nsdk={path='../sdk',features=['chosen']}\n").unwrap();
+        let discovery = cargo_metadata(None, root, None, true, true).unwrap();
+        let request =
+            BuildRequest::from_cargo_args(&["build", "--workspace", "--offline"], root, None)
+                .unwrap();
+        let resolution = root.join("resolved");
+        let resolved = resolve_selected(&discovery, &request, &resolution).unwrap();
+        let packages: Vec<_> = resolved
+            .packages
+            .iter()
+            .filter(|p| p.name == "sdk")
+            .collect();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(
+            packages[0].manifest_path,
+            root.join("sdk/Cargo.toml").canonicalize().unwrap()
+        );
+        assert!(!resolution.join("binary-roots/sdk").exists());
+        let node = resolved
+            .resolve
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|n| n.id == packages[0].id)
+            .unwrap();
+        assert!(node.features.iter().any(|f| f == "chosen"));
+    }
+
+    #[test]
+    fn resolution_preserves_library_target_names_and_explicit_renames() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let members = ["xml-rs", "app", "renamed-app", "dev-app", "build-app"];
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[workspace]\nmembers={members:?}\nresolver='2'\n"),
+        )
+        .unwrap();
+        for name in members {
+            fs::create_dir_all(root.join(name).join("src")).unwrap();
+            fs::write(root.join(name).join("src/lib.rs"), "").unwrap();
+        }
+        fs::write(
+            root.join("xml-rs/Cargo.toml"),
+            "[package]\nname='xml-rs'\nversion='0.1.0'\n[lib]\nname='xml'\n",
+        )
+        .unwrap();
+        fs::write(root.join("app/Cargo.toml"), "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nxml-rs={path='../xml-rs',optional=true}\n[features]\ndefault=['dep:xml-rs']\n").unwrap();
+        fs::write(root.join("renamed-app/Cargo.toml"), "[package]\nname='renamed-app'\nversion='0.1.0'\n[dependencies]\ncustom-xml={package='xml-rs',path='../xml-rs'}\n").unwrap();
+        fs::write(root.join("dev-app/Cargo.toml"), "[package]\nname='dev-app'\nversion='0.1.0'\n[dev-dependencies]\nxml-rs={path='../xml-rs'}\n").unwrap();
+        fs::write(root.join("build-app/Cargo.toml"), "[package]\nname='build-app'\nversion='0.1.0'\n[build-dependencies]\nxml-rs={path='../xml-rs'}\n").unwrap();
+        fs::write(root.join("build-app/build.rs"), "fn main() {}\n").unwrap();
+        let discovery = cargo_metadata(None, root, None, true, true).unwrap();
+        for (name, operation, expected_name, kind) in [
+            ("app", "build", "xml", None),
+            ("renamed-app", "build", "custom_xml", None),
+            ("dev-app", "test", "xml", Some("dev")),
+            ("build-app", "build", "xml", Some("build")),
+        ] {
+            let request =
+                BuildRequest::from_cargo_args(&[operation, "-p", name, "--offline"], root, None)
+                    .unwrap();
+            let resolved =
+                resolve_selected(&discovery, &request, &root.join(format!("resolved-{name}")))
+                    .unwrap();
+            let package_id = &resolved
+                .packages
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap()
+                .id;
+            let node = resolved
+                .resolve
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|node| &node.id == package_id)
+                .unwrap();
+            let edges = &node.contexts[&CompilationContext::Target].deps;
+            assert_eq!(edges.len(), 1, "dependency edge for {name}: {edges:?}");
+            assert_eq!(edges[0].name, expected_name, "extern name for {name}");
+            assert_eq!(edges[0].dep_kinds[0].kind.as_deref(), kind);
+        }
     }
 
     #[test]

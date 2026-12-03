@@ -79,28 +79,21 @@ launch cost. No-flag legacy Cargo launch remains a single `cargo run`.
 
 ## Set up a consumer
 
-The framework crates are version 6.0.0. The standalone `tracel-xtask-cli` keeps its
-independent version, 1.3.0. These backend-mode changes are currently available in
-this source checkout; installing a registry release labelled 1.3.0 does not by
-itself establish that it includes them. Until these changes are published,
-install the CLI from the framework checkout:
+Use Rust 1.88 or later. Install the standalone CLI for framework v6:
 
 ```sh
-cargo install --path crates/tracel-xtask-cli --locked
+cargo install tracel-xtask-cli --version 1.3.0 --locked
 ```
 
-If an existing installation prevents replacement, add `--force`. In the
-consumer's repository-local `xtask/Cargo.toml`, use the framework source path and
-explicitly enable its Bazel feature alongside the commands you need:
+In the consumer's repository-local `xtask/Cargo.toml`, enable the Bazel feature
+alongside the commands you need:
 
 ```toml
 [dependencies]
-tracel-xtask = { path = "/path/to/xtask/crates/tracel-xtask", version = "=6.0.0", features = ["build", "compile", "check", "test", "clean", "bazel"] }
+tracel-xtask = { version = "=6.0.0", features = ["build", "compile", "check", "test", "clean", "bazel"] }
 ```
 
-Replace the path with your framework checkout, or use an appropriate relative
-path. Once framework v6 is published, remove the temporary `path` to use the
-registry dependency. The `bazel` feature is an explicit opt-in: existing command
+The `bazel` feature is an explicit opt-in: existing command
 features, `all`, and `utils-all` do not enable it. With it enabled and no backend
 override, supported compilation uses native Bazel, including the standalone
 CLI's cached xtask build. Set `[build].backend = "auto"` only when you want
