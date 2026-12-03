@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 home.workspace = true
-toml_edit = "0.24.0"
+toml_edit = "0.25.20"
 serde_json.workspace = true
 tracel-xtask-build = { path = "../tracel-xtask-build", version = "=6.0.0" }
 

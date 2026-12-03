@@ -1,7 +1,7 @@
 # tracel-xtask
 
 Tracel xtask provides reusable build, check, test, and repository maintenance
-commands for Rust projects. It requires Rust 1.88 or later.
+commands for Rust projects. It requires Rust 1.89 or later.
 
 Install the standalone launcher for framework v6:
 

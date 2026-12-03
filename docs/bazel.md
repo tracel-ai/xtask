@@ -10,8 +10,7 @@ Generated Bazel modules do not modify or load a repository's existing Bazel conf
 See [backend modes](backend-modes.md) for source installation, consumer setup,
 configuration precedence, separate bootstrap selection, and session comparisons.
 Install the matching standalone CLI with
-`cargo install tracel-xtask-cli --version 1.3.0 --locked`. The CLI and framework
-require Rust 1.88 or later.
+`cargo install tracel-xtask-cli --version 1.3.0 --locked`. The CLI requires Rust 1.88 or later. The framework requires Rust 1.89 or later.
 
 ## Compilation graph
 

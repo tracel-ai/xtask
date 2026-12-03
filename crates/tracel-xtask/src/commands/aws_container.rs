@@ -82,7 +82,7 @@ pub struct AwsContainerListSubCmdArgs {
     /// Container repository name
     #[arg(long)]
     pub repository: String,
-    /// The tag reprensenting the latest tag (defaults to the environment name if omitted)
+    /// The tag representing the latest tag (defaults to the environment name if omitted)
     #[arg(long)]
     pub latest_tag: Option<String>,
     /// Rollback tag applied by this command (defaults to `rollback_<environment>` if omitted)
