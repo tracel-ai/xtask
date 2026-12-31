@@ -78,12 +78,70 @@ fn parse_workspace_member0(specs: &str) -> Option<(String, String)> {
 }
 
 /// Cargo metadata format for member specs (rust >= 1.77)
-/// Example:
+/// Examples:
 /// "path+file:///Users/username/burn/backend-comparison#0.13.0"
+/// "path+file:///Users/username/burn/crates/parser#promql-parser@0.11.2"
 fn parse_workspace_member1(specs: &str) -> Option<(String, String)> {
     let no_prefix = specs.replace(MEMBER_PATH_PREFIX, "").replace(')', "");
-    let path = Path::new(no_prefix.split_once('#')?.0);
-    let name = path.file_name()?.to_str()?;
+    let (path_str, fragment) = no_prefix.rsplit_once('#')?;
+    let path = Path::new(path_str);
+    let name = match fragment.split_once('@') {
+        Some((pkg_name, _)) if !pkg_name.is_empty() => pkg_name,
+        _ => path.file_name()?.to_str()?,
+    };
     let path = path.to_str()?;
     Some((name.to_string(), path.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case(
+        "/Users/username/burn/backend-comparison#0.13.0",
+        Some(("backend-comparison", "/Users/username/burn/backend-comparison"))
+    )]
+    #[case(
+        "/Users/username/repo/crates/parser#promql-parser@0.11.2",
+        Some(("promql-parser", "/Users/username/repo/crates/parser"))
+    )]
+    #[case(
+        "/Users/username/repo/crates/dir#my-crate@0.1.0-alpha.1",
+        Some(("my-crate", "/Users/username/repo/crates/dir"))
+    )]
+    #[case(
+        "/Users/username/repo/crates/dir#",
+        Some(("dir", "/Users/username/repo/crates/dir"))
+    )]
+    #[case(
+        "/Users/username/repo/crates/dir#@0.1.0",
+        Some(("dir", "/Users/username/repo/crates/dir"))
+    )]
+    #[case("/Users/username/repo/crates/dir", None)]
+    fn parse_workspace_member1_cases(#[case] suffix: &str, #[case] expected: Option<(&str, &str)>) {
+        let spec = format!("{MEMBER_PATH_PREFIX}{suffix}");
+        let expected = expected.map(|(n, p)| (n.to_string(), p.to_string()));
+        assert_eq!(parse_workspace_member1(&spec), expected);
+    }
+
+    #[test]
+    fn parse_workspace_member1_empty() {
+        assert_eq!(parse_workspace_member1(""), None);
+    }
+
+    #[test]
+    fn parse_workspace_member0_distinct_dir_name() {
+        let spec = format!(
+            "promql-parser 0.11.2 ({MEMBER_PATH_PREFIX}/Users/username/repo/crates/parser)"
+        );
+        assert_eq!(
+            parse_workspace_member0(&spec),
+            Some((
+                "promql-parser".to_string(),
+                "/Users/username/repo/crates/parser".to_string()
+            ))
+        );
+    }
 }

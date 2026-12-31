@@ -194,11 +194,24 @@ fn local_version(crate_name: &str) -> anyhow::Result<String> {
         .expect("cargo pkgid output should be valid UTF-8")
         .trim_end();
 
-    let (_, local_version) = pkgid
+    parse_pkgid_version(pkgid)
+}
+
+fn parse_pkgid_version(pkgid: &str) -> anyhow::Result<String> {
+    let (_, fragment) = pkgid
+        .trim()
         .rsplit_once('#')
         .ok_or_else(|| anyhow!("pkgid output should contain a version after '#': {pkgid}"))?;
+    let version = fragment
+        .rsplit_once('@')
+        .map_or(fragment, |(_, version)| version);
+    if version.is_empty() {
+        return Err(anyhow!(
+            "pkgid output should contain a version after '#': {pkgid}"
+        ));
+    }
 
-    Ok(local_version.to_string())
+    Ok(version.to_string())
 }
 
 fn remote_version(crate_name: &str) -> anyhow::Result<Option<String>> {
@@ -293,6 +306,31 @@ mod tests {
     #[case("V2.0.0-alpha.2", "2.0.0-alpha.2")]
     fn strip_leading_v_cases(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(strip_leading_v(input), expected);
+    }
+
+    #[rstest]
+    #[case("path+file:///Users/username/repo/crates/foo#0.1.0", "0.1.0")]
+    #[case(
+        "path+file:///Users/username/repo/crates/parser#promql-parser@0.11.2",
+        "0.11.2"
+    )]
+    #[case(
+        "path+file:///Users/username/repo/crates/parser#promql-parser@0.11.2-rc.1\n",
+        "0.11.2-rc.1"
+    )]
+    #[case("path+file:///C:/repo/crates/parser#promql-parser@1.2.3", "1.2.3")]
+    fn parse_pkgid_version_cases(#[case] pkgid: &str, #[case] expected: &str) {
+        let version = parse_pkgid_version(pkgid).expect("pkgid version extraction should succeed");
+        assert_eq!(version, expected);
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case("path+file:///Users/username/repo/crates/foo")]
+    #[case("path+file:///Users/username/repo/crates/foo#")]
+    #[case("path+file:///Users/username/repo/crates/foo#bar@")]
+    fn parse_pkgid_version_invalid(#[case] pkgid: &str) {
+        assert!(parse_pkgid_version(pkgid).is_err());
     }
 
     #[test]
